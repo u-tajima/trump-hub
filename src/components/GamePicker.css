@@ -237,3 +237,14 @@
   gap: 8px;
   overflow: hidden;
 }
+
+@media (min-width: 720px) {
+  .game-picker-modal-card {
+    width: min(740px, 92vw);
+    max-width: 740px;
+  }
+
+  .game-grid-compact {
+    max-height: 60dvh;
+  }
+}

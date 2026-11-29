@@ -249,3 +249,10 @@
   color: var(--text-muted);
   margin-top: 2px;
 }
+
+
+@media (min-width: 720px) {
+  .igo-board-stage {
+    max-width: min(620px, 66dvh);
+  }
+}

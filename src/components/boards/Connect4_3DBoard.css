@@ -337,3 +337,10 @@
   font-weight: 700;
   flex: 1;
 }
+
+
+@media (min-width: 720px) {
+  .c43d-stage-wrap {
+    height: clamp(420px, 58dvh, 620px);
+  }
+}

@@ -538,3 +538,11 @@
   background: rgba(255, 255, 255, 0.12);
   color: #f8fafc;
 }
+
+
+@media (min-width: 720px) {
+  .shogi-root {
+    max-width: min(620px, 66dvh);
+    gap: 8px;
+  }
+}

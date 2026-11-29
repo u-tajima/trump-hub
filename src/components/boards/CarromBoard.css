@@ -296,3 +296,10 @@
     box-shadow: 0 0 14px rgba(248, 113, 113, 0.9);
   }
 }
+
+
+@media (min-width: 720px) {
+  .carrom-canvas {
+    max-width: min(100%, 580px, 62dvh);
+  }
+}

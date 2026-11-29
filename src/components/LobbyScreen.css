@@ -20,3 +20,26 @@
   border-color: rgba(56, 189, 248, 0.45);
   color: #bae6fd;
 }
+
+.lobby-body-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lobby-col-left,
+.lobby-col-right {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+@media (min-width: 860px) {
+  .lobby-body-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    align-items: start;
+    gap: 16px;
+  }
+}

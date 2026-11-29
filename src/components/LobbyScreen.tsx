@@ -120,7 +120,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </button>
       </header>
 
-      <section className="card-panel room-code-panel">
+      <div className="lobby-body-grid">
+        <div className="lobby-col-left">
+          <section className="card-panel room-code-panel">
         <div className="room-code-label">部屋コード</div>
         <div className="room-code-value">{lobby.config.roomCode}</div>
         <div className="room-share-actions">
@@ -199,7 +201,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           ))}
         </ul>
       </section>
+        </div>
 
+        <div className="lobby-col-right">
       <section className="card-panel">
         <div className="panel-header-row">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -295,6 +299,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </div>
         )}
       </section>
+        </div>
+      </div>
 
       {showGamePicker && isHost && (
         <div className="modal-backdrop" onClick={() => setShowGamePicker(false)}>

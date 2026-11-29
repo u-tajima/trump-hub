@@ -310,3 +310,10 @@
   font-size: 15px;
   font-weight: 900;
 }
+
+
+@media (min-width: 720px) {
+  .crokinole-canvas {
+    max-width: min(100%, 580px, 62dvh);
+  }
+}
