@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import type { DoubtClientState } from '../../games/doubt';
 import { formatRank } from '../../types/card';
+import { CardFanHand } from '../CardFanHand';
+import { TableCardPile } from '../CardTableVisuals';
 import { PlayingCard } from '../PlayingCard';
 
 interface DoubtBoardProps {
@@ -92,7 +94,19 @@ export const DoubtBoard: React.FC<DoubtBoardProps> = ({
 
         <div className="doubt-pile-info">
           <div className="pile-stack">
-            {state.pileCount > 0 ? <PlayingCard faceDown size="md" /> : <div className="empty-pile">0枚</div>}
+            {state.pileCount > 0 ? (
+              <TableCardPile
+                faceDown
+                size="md"
+                underlayBack
+                underlayCount={
+                  state.pileCount >= 8 ? 3 : state.pileCount >= 4 ? 2 : state.pileCount >= 2 ? 1 : 0
+                }
+                playKey={state.pileCount}
+              />
+            ) : (
+              <div className="empty-pile">0枚</div>
+            )}
           </div>
           <div className="pile-count">場の枚数: {state.pileCount}枚</div>
         </div>
@@ -166,17 +180,16 @@ export const DoubtBoard: React.FC<DoubtBoardProps> = ({
                 : '相手のターン待機中…'}
             </span>
           </div>
-          <div className="hand-scroll">
-            {state.myHand.map((card) => (
-              <PlayingCard
-                key={card.id}
-                card={card}
-                size="md"
-                selected={activeSelectedIds.includes(card.id)}
-                onClick={() => toggleCard(card.id)}
-              />
-            ))}
-          </div>
+          <CardFanHand
+            size="md"
+            items={state.myHand.map((card) => ({
+              id: card.id,
+              card,
+              selected: activeSelectedIds.includes(card.id),
+              disabled: !isMyTurn,
+              onClick: isMyTurn ? () => toggleCard(card.id) : undefined,
+            }))}
+          />
           <div className="action-bar">
             <button
               type="button"

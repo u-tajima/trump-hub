@@ -17,7 +17,9 @@ const GOAL_LEFT = (TABLE_W - GOAL_WIDTH) / 2;
 const GOAL_RIGHT = (TABLE_W + GOAL_WIDTH) / 2;
 const MALLET_R = 40;
 const PUCK_R = 24;
-const SUBSTEPS = 4;
+const MIN_SUBSTEPS = 6;
+const MAX_SUBSTEPS = 24;
+const MAX_SUBSTEP_DISP = PUCK_R * 0.35;
 
 interface MalletBody {
   x: number;
@@ -238,38 +240,64 @@ function drawMallet(
 function drawPuck(
   ctx: CanvasRenderingContext2D,
   puck: PuckBody,
-  trail: { x: number; y: number }[]
+  trail: { x: number; y: number }[],
+  maxPuckSpeed: number
 ): void {
-  // 残像トレイル
+  const speed = Math.hypot(puck.vx, puck.vy);
+  const smashThreshold = maxPuckSpeed * 0.72;
+  const isSmash = speed >= smashThreshold;
+  const smashIntensity = isSmash
+    ? clamp((speed - smashThreshold) / Math.max(1, maxPuckSpeed - smashThreshold), 0, 1)
+    : 0;
+
+  // 残像トレイル（通常域: シアン / 高速スマッシュ域: 熱いアンバー〜オレンジ）
   for (let i = 0; i < trail.length; i++) {
     const t = (i + 1) / (trail.length + 1);
     const pt = trail[i];
-    ctx.fillStyle = `rgba(251, 191, 36, ${t * 0.28})`;
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, PUCK_R * (0.45 + t * 0.5), 0, Math.PI * 2);
-    ctx.fill();
+    if (isSmash) {
+      const r = Math.round(251 - smashIntensity * 2);
+      const g = Math.round(165 - smashIntensity * 55);
+      const b = Math.round(36 - smashIntensity * 14);
+      const alpha = t * (0.34 + smashIntensity * 0.16);
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, PUCK_R * (0.5 + t * 0.56), 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const speedAlpha = clamp(speed / Math.max(1, smashThreshold), 0.15, 1);
+      ctx.fillStyle = `rgba(56, 189, 248, ${t * 0.28 * speedAlpha})`;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, PUCK_R * (0.42 + t * 0.48), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   ctx.save();
-  ctx.shadowColor = '#f59e0b';
-  ctx.shadowBlur = 20;
+  ctx.shadowColor = isSmash ? '#f97316' : '#38bdf8';
+  ctx.shadowBlur = isSmash ? 26 + smashIntensity * 10 : 18;
 
   const grad = ctx.createRadialGradient(puck.x - 6, puck.y - 6, 3, puck.x, puck.y, PUCK_R);
-  grad.addColorStop(0, '#fffbeb');
-  grad.addColorStop(0.55, '#fbbf24');
-  grad.addColorStop(1, '#b45309');
+  if (isSmash) {
+    grad.addColorStop(0, '#fff7ed');
+    grad.addColorStop(0.5, '#fb923c');
+    grad.addColorStop(1, '#c2410c');
+  } else {
+    grad.addColorStop(0, '#fffbeb');
+    grad.addColorStop(0.55, '#fbbf24');
+    grad.addColorStop(1, '#b45309');
+  }
 
   ctx.fillStyle = grad;
   ctx.beginPath();
   ctx.arc(puck.x, puck.y, PUCK_R, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.strokeStyle = '#fef3c7';
-  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = isSmash ? '#ffedd5' : '#fef3c7';
+  ctx.lineWidth = isSmash ? 3 : 2.5;
   ctx.stroke();
 
   ctx.shadowBlur = 0;
-  ctx.strokeStyle = 'rgba(120, 53, 15, 0.5)';
+  ctx.strokeStyle = isSmash ? 'rgba(154, 52, 18, 0.55)' : 'rgba(120, 53, 15, 0.5)';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.arc(puck.x, puck.y, PUCK_R * 0.52, 0, Math.PI * 2);
@@ -433,31 +461,39 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
     }
   }, [state.lastGoalSeq, state.lastGoalBy, state.players]);
 
-  const spawnHitEffects = (x: number, y: number, color: string, count: number) => {
+  const spawnHitEffects = (
+    x: number,
+    y: number,
+    color: string,
+    count: number,
+    speedScale = 1,
+    secondaryColor?: string
+  ) => {
     const sim = simRef.current;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
-      const spd = 2.5 + Math.random() * 7.5;
+      const spd = (2.2 + Math.random() * 7.2) * speedScale;
+      const useSecondary = secondaryColor && i % 2 === 1;
       sim.sparks.push({
         x,
         y,
         vx: Math.cos(a) * spd,
         vy: Math.sin(a) * spd,
         life: 0,
-        maxLife: 16 + Math.random() * 12,
-        color,
-        size: 2.5 + Math.random() * 3,
+        maxLife: 14 + Math.random() * 14,
+        color: useSecondary ? secondaryColor : color,
+        size: (2.2 + Math.random() * 2.8) * Math.min(1.4, 0.8 + speedScale * 0.25),
       });
     }
-    if (sim.sparks.length > 48) {
-      sim.sparks.splice(0, sim.sparks.length - 48);
+    if (sim.sparks.length > 72) {
+      sim.sparks.splice(0, sim.sparks.length - 72);
     }
     sim.ripples.push({
       x,
       y,
       life: 0,
-      maxLife: 20,
-      color,
+      maxLife: Math.round(18 + Math.min(8, speedScale * 4)),
+      color: secondaryColor ?? color,
     });
   };
 
@@ -477,7 +513,7 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
 
       const sim = simRef.current;
       const isFast = curState.rules.puckSpeed === 'fast';
-      const maxPuckSpeed = isFast ? 28 : 22;
+      const maxPuckSpeed = isFast ? 34 : 27;
       const friction = isFast ? 0.9965 : 0.9945;
 
       // CPU AI（Player 1 = 上側マレット）
@@ -523,19 +559,45 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
         }
       }
 
-      // マレットの滑らか追従と速度算出
+      // マレットの今フレーム目標位置と実速度を事前算出（物理ループ内で補間移動する）
+      const malletMoves: {
+        prevX: number;
+        prevY: number;
+        nextX: number;
+        nextY: number;
+        stepVx: number;
+        stepVy: number;
+      }[] = [];
+
       for (let i = 0; i < 2; i++) {
         const m = sim.mallets[i];
         const prevX = m.x;
         const prevY = m.y;
         const lerp = i === 1 && curCpu ? 0.65 : 0.52;
-        m.x += (m.targetX - m.x) * lerp;
-        m.y += (m.targetY - m.y) * lerp;
-        const clamped = clampMalletPos(m.x, m.y, i === 0 ? 'bottom' : 'top');
-        m.x = clamped.x;
-        m.y = clamped.y;
-        m.vx = m.x - prevX;
-        m.vy = m.y - prevY;
+        const rawNextX = m.x + (m.targetX - m.x) * lerp;
+        const rawNextY = m.y + (m.targetY - m.y) * lerp;
+        const clamped = clampMalletPos(rawNextX, rawNextY, i === 0 ? 'bottom' : 'top');
+        m.vx = clamped.x - prevX;
+        m.vy = clamped.y - prevY;
+        malletMoves.push({
+          prevX,
+          prevY,
+          nextX: clamped.x,
+          nextY: clamped.y,
+          stepVx: 0,
+          stepVy: 0,
+        });
+      }
+
+      const runActivePhysics =
+        curState.phase === 'playing' && !curGuest && sim.goalPauseFrames <= 0;
+
+      if (!runActivePhysics) {
+        // 物理停止中・ゲスト側はマレット位置を直接更新
+        for (let i = 0; i < 2; i++) {
+          sim.mallets[i].x = malletMoves[i].nextX;
+          sim.mallets[i].y = malletMoves[i].nextY;
+        }
       }
 
       // 物理演算（ホスト / ローカル / CPU戦）
@@ -622,10 +684,41 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
             return null;
           };
 
-          for (let sub = 0; sub < SUBSTEPS; sub++) {
+          // 1フレームの最大移動量から動的サブステップ数を決定（トンネリング完全防止）
+          const puckDisp = Math.hypot(puck.vx, puck.vy);
+          const m0Disp = Math.hypot(sim.mallets[0].vx, sim.mallets[0].vy);
+          const m1Disp = Math.hypot(sim.mallets[1].vx, sim.mallets[1].vy);
+          const maxDisp = Math.max(puckDisp, m0Disp, m1Disp);
+          const steps = Math.max(
+            MIN_SUBSTEPS,
+            Math.min(MAX_SUBSTEPS, Math.ceil(maxDisp / MAX_SUBSTEP_DISP))
+          );
+
+          for (let i = 0; i < 2; i++) {
+            malletMoves[i].stepVx = (malletMoves[i].nextX - malletMoves[i].prevX) / steps;
+            malletMoves[i].stepVy = (malletMoves[i].nextY - malletMoves[i].prevY) / steps;
+          }
+
+          const minDist = MALLET_R + PUCK_R;
+          const hitLoggedThisFrame: [boolean, boolean] = [false, false];
+
+          for (let sub = 0; sub < steps; sub++) {
+            // マレットも 1/steps ずつ滑らかに補間移動
+            for (let mIdx = 0; mIdx < 2; mIdx++) {
+              const m = sim.mallets[mIdx];
+              const move = malletMoves[mIdx];
+              const nextClamped = clampMalletPos(
+                m.x + move.stepVx,
+                m.y + move.stepVy,
+                mIdx === 0 ? 'bottom' : 'top'
+              );
+              m.x = nextClamped.x;
+              m.y = nextClamped.y;
+            }
+
             const prevY = puck.y;
-            puck.x += puck.vx / SUBSTEPS;
-            puck.y += puck.vy / SUBSTEPS;
+            puck.x += puck.vx / steps;
+            puck.y += puck.vy / steps;
 
             scoredBy = resolvePuckWallsAndGoal(prevY, true);
             if (scoredBy !== null) break;
@@ -637,52 +730,143 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
               const m = sim.mallets[mIdx];
               const dx = puck.x - m.x;
               const dy = puck.y - m.y;
-              const minDist = MALLET_R + PUCK_R;
               const distSq = dx * dx + dy * dy;
 
-              if (distSq < minDist * minDist && distSq > 0.0001) {
+              if (distSq < minDist * minDist) {
                 collidedWithMallet = true;
-                const dist = Math.sqrt(distSq);
-                const nx = dx / dist;
-                const ny = dy / dist;
+                let nx = 0;
+                let ny = mIdx === 0 ? -1 : 1;
+                let dist = 0;
 
-                // めり込み押し出し
+                if (distSq > 0.0001) {
+                  dist = Math.sqrt(distSq);
+                  nx = dx / dist;
+                  ny = dy / dist;
+                } else {
+                  const mSpd = Math.hypot(m.vx, m.vy);
+                  if (mSpd > 0.01) {
+                    nx = m.vx / mSpd;
+                    ny = m.vy / mSpd;
+                  }
+                }
+
+                // めり込み完全分離（overlap + 0.5px 押し出し）
                 const overlap = minDist - dist;
                 puck.x += nx * (overlap + 0.5);
                 puck.y += ny * (overlap + 0.5);
 
-                // 相対速度に基づく弾き返し
-                const rvx = puck.vx - m.vx;
-                const rvy = puck.vy - m.vy;
-                const relNormal = rvx * nx + rvy * ny;
+                // 法線(n)・接線(t)分解
+                const tx = -ny;
+                const ty = nx;
+                const malletVn = m.vx * nx + m.vy * ny;
+                const malletVt = m.vx * tx + m.vy * ty;
+                const puckVn = puck.vx * nx + puck.vy * ny;
+                const puckVt = puck.vx * tx + puck.vy * ty;
+                const relVn = puckVn - malletVn; // 負なら接近中
 
-                if (relNormal < 0) {
-                  const restitution = isFast ? 1.04 : 0.96;
-                  const impulse = -(1 + restitution) * relNormal;
-                  puck.vx += nx * impulse + m.vx * 0.45;
-                  puck.vy += ny * impulse + m.vy * 0.45;
-                } else {
-                  puck.vx += nx * 4 + m.vx * 0.6;
-                  puck.vy += ny * 4 + m.vy * 0.6;
+                if (relVn < 0) {
+                  const relNormalSpeed = -relVn;
+                  const malletSpeed = Math.hypot(m.vx, m.vy);
+                  // マレット進行方向が衝突法線と一致する度合い（正面衝突ほど 1.0）
+                  const directness = malletSpeed > 0.01 ? clamp(malletVn / malletSpeed, 0, 1) : 0;
+
+                  // 静止ブロック／引き当てでも自然な跳ね返り（強制最低速ブーストなし）
+                  const baseRestitution = 0.78;
+                  let newPuckVn = malletVn + relNormalSpeed * baseRestitution;
+
+                  if (malletVn > 1.2) {
+                    // 低速押し当て〜高速スイング強打（スマッシュ）を滑らかに加速
+                    const swingExcess = malletVn - 1.2;
+                    const swingRatio = clamp(swingExcess / 14, 0, 1);
+                    const smashScale = isFast ? 14 : 11;
+                    const smashBoost =
+                      swingRatio * swingRatio * directness * smashScale +
+                      swingExcess * (0.28 + 0.35 * directness) +
+                      Math.min(relNormalSpeed, 24) * swingRatio * directness * 0.18;
+                    newPuckVn += smashBoost;
+                  }
+
+                  // カット打ち（斜め擦り当て）: マレットの接線速度成分 0.25 を反映
+                  const newPuckVt = puckVt + malletVt * 0.25;
+
+                  puck.vx = nx * newPuckVn + tx * newPuckVt;
+                  puck.vy = ny * newPuckVn + ty * newPuckVt;
+
+                  // 速度上限クランプ
+                  const spd = Math.hypot(puck.vx, puck.vy);
+                  if (spd > maxPuckSpeed) {
+                    puck.vx = (puck.vx / spd) * maxPuckSpeed;
+                    puck.vy = (puck.vy / spd) * maxPuckSpeed;
+                  }
+
+                  if (!hitLoggedThisFrame[mIdx]) {
+                    hitLoggedThisFrame[mIdx] = true;
+                    sim.rallyCount += 1;
+
+                    // インパクトの強さに比例した火花＆スマッシュ演出
+                    const finalSpd = Math.hypot(puck.vx, puck.vy);
+                    const impactMetric =
+                      relNormalSpeed * 0.65 + Math.max(0, malletVn) * 0.9 + finalSpd * 0.25;
+                    const impactIntensity = clamp(impactMetric / (maxPuckSpeed * 1.15), 0, 1);
+                    const isSmashHit = finalSpd >= maxPuckSpeed * 0.72 || impactIntensity >= 0.68;
+                    const sparkCount = Math.round(4 + impactIntensity * 20);
+                    const sparkSpeedScale = 0.65 + impactIntensity * 0.95;
+                    const hitColor = mIdx === 0 ? '#22d3ee' : '#fb7185';
+                    const smashSparkColor = isSmashHit ? '#fb923c' : undefined;
+
+                    spawnHitEffects(
+                      m.x + nx * MALLET_R,
+                      m.y + ny * MALLET_R,
+                      hitColor,
+                      sparkCount,
+                      sparkSpeedScale,
+                      smashSparkColor
+                    );
+                  }
                 }
-
-                // 速度上限クランプ
-                const spd = Math.hypot(puck.vx, puck.vy);
-                if (spd > maxPuckSpeed) {
-                  puck.vx = (puck.vx / spd) * maxPuckSpeed;
-                  puck.vy = (puck.vy / spd) * maxPuckSpeed;
-                }
-
-                sim.rallyCount += 1;
-                const hitColor = mIdx === 0 ? '#22d3ee' : '#fb7185';
-                spawnHitEffects(m.x + nx * MALLET_R, m.y + ny * MALLET_R, hitColor, 10);
               }
             }
 
-            // マレット衝突押し出し後の壁クランプ＆ゴール判定
+            // マレット衝突押し出し後の壁クランプ＆挟み込み防止＆ゴール判定
             if (collidedWithMallet) {
               scoredBy = resolvePuckWallsAndGoal(prePushY, false);
               if (scoredBy !== null) break;
+
+              // 壁際でマレットがパックを挟み込んだ場合、マレット側をわずかに押し戻す
+              for (let mIdx = 0; mIdx < 2; mIdx++) {
+                const m = sim.mallets[mIdx];
+                const dx2 = m.x - puck.x;
+                const dy2 = m.y - puck.y;
+                const distSq2 = dx2 * dx2 + dy2 * dy2;
+
+                if (distSq2 < minDist * minDist) {
+                  let px = 0;
+                  let py = mIdx === 0 ? 1 : -1;
+                  let dist2 = 0;
+                  if (distSq2 > 0.0001) {
+                    dist2 = Math.sqrt(distSq2);
+                    px = dx2 / dist2;
+                    py = dy2 / dist2;
+                  }
+
+                  const pushBack = minDist - dist2 + 0.5;
+                  const pushed = clampMalletPos(
+                    m.x + px * pushBack,
+                    m.y + py * pushBack,
+                    mIdx === 0 ? 'bottom' : 'top'
+                  );
+                  m.x = pushed.x;
+                  m.y = pushed.y;
+
+                  // 同一フレームの残りサブステップで再びパック方向へ押し込まないようクリップ
+                  const move = malletMoves[mIdx];
+                  const intoPuck = move.stepVx * -px + move.stepVy * -py;
+                  if (intoPuck > 0) {
+                    move.stepVx += px * intoPuck;
+                    move.stepVy += py * intoPuck;
+                  }
+                }
+              }
             }
           }
 
@@ -858,7 +1042,7 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
           ctx.globalAlpha = 1;
 
           // パック & マレット描画
-          drawPuck(ctx, sim.puck, sim.trail);
+          drawPuck(ctx, sim.puck, sim.trail, maxPuckSpeed);
           drawMallet(ctx, sim.mallets[0].x, sim.mallets[0].y, '#22d3ee', '#06b6d4');
           drawMallet(ctx, sim.mallets[1].x, sim.mallets[1].y, '#fb7185', '#f43f5e');
 

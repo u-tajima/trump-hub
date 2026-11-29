@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { type SevensClientState, canPlaceNormalCard } from '../../games/sevens';
 import { SUIT_COLORS, SUIT_SYMBOLS, formatRank } from '../../types/card';
-import { PlayingCard } from '../PlayingCard';
+import { CardFanHand } from '../CardFanHand';
 
 interface SevensBoardProps {
   state: SevensClientState;
@@ -133,22 +133,20 @@ export const SevensBoard: React.FC<SevensBoardProps> = ({ state, onAction }) => 
                 : '相手のターン待機中…'}
             </span>
           </div>
-          <div className="hand-scroll">
-            {state.myHand.map((card) => {
+          <CardFanHand
+            size="md"
+            items={state.myHand.map((card) => {
               const playable = isMyTurn && canPlayCard(card.suit, card.rank);
-              return (
-                <PlayingCard
-                  key={card.id}
-                  card={card}
-                  size="md"
-                  highlight={playable}
-                  selected={jokerSelectedId === card.id}
-                  disabled={!playable}
-                  onClick={() => handleCardClick(card.id, card.suit, card.rank)}
-                />
-              );
+              return {
+                id: card.id,
+                card,
+                highlight: playable,
+                selected: jokerSelectedId === card.id,
+                disabled: !playable,
+                onClick: playable ? () => handleCardClick(card.id, card.suit, card.rank) : undefined,
+              };
             })}
-          </div>
+          />
           <div className="action-bar">
             <button
               type="button"

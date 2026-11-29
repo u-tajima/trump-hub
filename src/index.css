@@ -1148,8 +1148,8 @@ body {
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 24px;
-  padding: 16px;
+  gap: 12px;
+  padding: 12px 6px;
 }
 
 .speed-pile-slot {
@@ -1741,7 +1741,7 @@ body {
   }
 }
 
-/* Realistic Card Deal & Shuffle Animations */
+/* Realistic Card Deal, Play-In & Shuffle Animations */
 .trump-card--enter {
   animation: cardDealPop 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -1754,6 +1754,27 @@ body {
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+.trump-card--play-in {
+  animation: cardPlayIn 0.34s cubic-bezier(0.2, 0.9, 0.28, 1.04) both;
+}
+
+@keyframes cardPlayIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-30px) scale(1.16) rotate(calc(var(--card-tilt, 0deg) - 9deg));
+    box-shadow: 0 18px 26px rgba(0, 0, 0, 0.5);
+  }
+  62% {
+    opacity: 1;
+    transform: translateY(2px) scale(0.97) rotate(calc(var(--card-tilt, 0deg) + 1.4deg));
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotate(var(--card-tilt, 0deg));
   }
 }
 

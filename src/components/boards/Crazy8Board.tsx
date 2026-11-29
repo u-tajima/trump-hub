@@ -13,7 +13,8 @@ import {
   canPlayCrazy8Card,
 } from '../../games/crazy8';
 import { SUIT_COLORS, SUIT_SYMBOLS, formatCardShort } from '../../types/card';
-import { PlayingCard } from '../PlayingCard';
+import { CardFanHand } from '../CardFanHand';
+import { DeckPile, TableCardPile } from '../CardTableVisuals';
 
 interface Crazy8BoardProps {
   state: Crazy8ClientState;
@@ -169,8 +170,8 @@ export const Crazy8Board: React.FC<Crazy8BoardProps> = ({ state, onAction }) => 
           }}
         >
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-            <PlayingCard
-              faceDown
+            <DeckPile
+              count={state.deckCount}
               size="lg"
               disabled={!isMyTurn}
               onClick={isMyTurn ? handleDraw : undefined}
@@ -181,10 +182,10 @@ export const Crazy8Board: React.FC<Crazy8BoardProps> = ({ state, onAction }) => 
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-            <PlayingCard
+            <TableCardPile
               card={state.topCard}
               size="lg"
-              animateIn
+              underlayCount={3}
               highlight={state.topCard.rank === 8}
               badge={
                 state.topCard.rank === 8
@@ -277,23 +278,21 @@ export const Crazy8Board: React.FC<Crazy8BoardProps> = ({ state, onAction }) => 
             <span>手札 {state.myHand.length}枚</span>
           </div>
 
-          <div className="hand-scroll">
-            {state.myHand.map((card) => {
+          <CardFanHand
+            size="md"
+            items={state.myHand.map((card) => {
               const canPlay = isMyTurn && playableIds.has(card.id);
               const isSelected = activeSelectedCard?.id === card.id;
-              return (
-                <PlayingCard
-                  key={card.id}
-                  card={card}
-                  size="md"
-                  selected={isSelected}
-                  highlight={canPlay && !isSelected}
-                  disabled={!canPlay}
-                  onClick={canPlay ? () => handleCardClick(card.id) : undefined}
-                />
-              );
+              return {
+                id: card.id,
+                card,
+                selected: isSelected,
+                highlight: canPlay && !isSelected,
+                disabled: !canPlay,
+                onClick: canPlay ? () => handleCardClick(card.id) : undefined,
+              };
             })}
-          </div>
+          />
 
           <div className="action-bar">
             <button

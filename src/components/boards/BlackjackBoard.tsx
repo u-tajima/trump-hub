@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Coins, Minus, Plus, Shield, Trophy } from 'lucide-react';
 import type { BlackjackClientState, BlackjackResult } from '../../games/blackjack';
-import { PlayingCard } from '../PlayingCard';
+import { BlackjackHandStack } from '../CardTableVisuals';
 import '../BetControl.css';
 
 interface BlackjackBoardProps {
@@ -143,16 +143,16 @@ export const BlackjackBoard: React.FC<BlackjackBoardProps> = ({ state, onAction 
           </span>
         </div>
 
-        <div className="table-cards-row" style={{ minHeight: 74, alignItems: 'center' }}>
+        <div style={{ minHeight: 84, display: 'flex', alignItems: 'center', justifyContent: 'center', width: '100%' }}>
           {state.dealerHand.length === 0 ? (
             <div className="empty-table-hint">ベット確定後にカードが配られます</div>
           ) : (
-            <>
-              {state.dealerHand.map((card) => (
-                <PlayingCard key={card.id} card={card} size="sm" animateIn />
-              ))}
-              {state.dealerHoleHidden && <PlayingCard faceDown size="sm" animateIn />}
-            </>
+            <BlackjackHandStack
+              cards={state.dealerHand}
+              holeHidden={state.dealerHoleHidden}
+              size="sm"
+              centered
+            />
           )}
         </div>
       </div>
@@ -289,18 +289,7 @@ export const BlackjackBoard: React.FC<BlackjackBoardProps> = ({ state, onAction 
               </div>
 
               {p.hand.length > 0 && (
-                <div
-                  style={{
-                    display: 'flex',
-                    gap: 4,
-                    overflowX: 'auto',
-                    paddingTop: 2,
-                  }}
-                >
-                  {p.hand.map((c) => (
-                    <PlayingCard key={c.id} card={c} size="xs" animateIn />
-                  ))}
-                </div>
+                <BlackjackHandStack cards={p.hand} size="xs" />
               )}
             </div>
           );

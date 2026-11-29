@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Shuffle, Trophy } from 'lucide-react';
 import type { OldMaidClientState } from '../../games/oldMaid';
 import { formatCardShort } from '../../types/card';
-import { PlayingCard } from '../PlayingCard';
+import { CardFanHand } from '../CardFanHand';
 
 interface OldMaidBoardProps {
   state: OldMaidClientState;
@@ -51,18 +51,18 @@ export const OldMaidBoard: React.FC<OldMaidBoardProps> = ({ state, onAction }) =
                 ? `${targetPlayer.name} の手札から1枚引いてください`
                 : `${turnPlayer?.name} が ${targetPlayer.name} から引いています…`}
             </div>
-            <div className="draw-cards-row">
-              {Array.from({ length: targetPlayer.handCount }, (_, idx) => (
-                <PlayingCard
-                  key={idx}
-                  faceDown
-                  size="md"
-                  highlight={isMyTurn}
-                  disabled={!isMyTurn}
-                  onClick={isMyTurn ? () => onAction({ type: 'draw', payload: { cardIndex: idx } }) : undefined}
-                />
-              ))}
-            </div>
+            <CardFanHand
+              size="md"
+              compact
+              ariaLabel={`${targetPlayer.name}の手札`}
+              items={Array.from({ length: targetPlayer.handCount }, (_, idx) => ({
+                id: `target-${targetPlayer.id}-${idx}`,
+                faceDown: true,
+                highlight: isMyTurn,
+                disabled: !isMyTurn,
+                onClick: isMyTurn ? () => onAction({ type: 'draw', payload: { cardIndex: idx } }) : undefined,
+              }))}
+            />
           </div>
         ) : (
           <div className="result-card">
@@ -109,11 +109,15 @@ export const OldMaidBoard: React.FC<OldMaidBoardProps> = ({ state, onAction }) =
               </button>
             )}
           </div>
-          <div className={`hand-scroll ${shuffling ? 'hand-shuffling' : ''}`}>
-            {state.myHand.map((card) => (
-              <PlayingCard key={card.id} card={card} size="md" animateIn />
-            ))}
-          </div>
+          <CardFanHand
+            size="md"
+            className={shuffling ? 'hand-shuffling' : ''}
+            items={state.myHand.map((card) => ({
+              id: card.id,
+              card,
+              animateIn: true,
+            }))}
+          />
         </div>
       )}
     </div>

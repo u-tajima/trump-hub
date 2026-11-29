@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { Flame, Lock, RefreshCw, Trophy } from 'lucide-react';
 import { type DaifugoClientState, canPlayOnTable } from '../../games/daifugo';
 import { SUIT_SYMBOLS, formatRank } from '../../types/card';
-import { PlayingCard } from '../PlayingCard';
+import { CardFanHand } from '../CardFanHand';
+import { TablePlayedFan } from '../CardTableVisuals';
 
 interface DaifugoBoardProps {
   state: DaifugoClientState;
@@ -119,11 +120,7 @@ export const DaifugoBoard: React.FC<DaifugoBoardProps> = ({ state, onAction }) =
 
       <div className="table-center daifugo-table">
         {state.tableTop ? (
-          <div className="table-cards-row">
-            {state.tableTop.cards.map((card) => (
-              <PlayingCard key={card.id} card={card} size="md" animateIn />
-            ))}
-          </div>
+          <TablePlayedFan cards={state.tableTop.cards} size="md" underlayCount={2} />
         ) : (
           <div className="empty-table-hint">場にカードがありません（親番）</div>
         )}
@@ -170,17 +167,15 @@ export const DaifugoBoard: React.FC<DaifugoBoardProps> = ({ state, onAction }) =
               </button>
             )}
           </div>
-          <div className="hand-scroll">
-            {state.myHand.map((card) => (
-              <PlayingCard
-                key={card.id}
-                card={card}
-                size="md"
-                selected={activeSelectedIds.includes(card.id)}
-                onClick={() => toggleCard(card.id)}
-              />
-            ))}
-          </div>
+          <CardFanHand
+            size="md"
+            items={state.myHand.map((card) => ({
+              id: card.id,
+              card,
+              selected: activeSelectedIds.includes(card.id),
+              onClick: () => toggleCard(card.id),
+            }))}
+          />
           {isMyEffect && state.pendingEffect?.type !== 'queenBomber' ? (
             <div className="action-bar">
               <button

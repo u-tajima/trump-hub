@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Coins, Minus, Plus, RefreshCw, Trophy } from 'lucide-react';
 import type { PokerClientState } from '../../games/poker';
+import { CardFanHand } from '../CardFanHand';
 import { PlayingCard } from '../PlayingCard';
 import '../BetControl.css';
 
@@ -141,22 +142,19 @@ export const PokerBoard: React.FC<PokerBoardProps> = ({ state, onAction }) => {
                 : '相手を待機中'}
             </span>
           </div>
-          <div className="hand-scroll">
-            {state.myHand.map((card) => (
-              <PlayingCard
-                key={card.id}
-                card={card}
-                size="md"
-                animateIn
-                selected={discardIds.includes(card.id)}
-                onClick={
-                  state.subPhase === 'draw' && isMyTurn
-                    ? () => toggleDiscard(card.id)
-                    : undefined
-                }
-              />
-            ))}
-          </div>
+          <CardFanHand
+            size="md"
+            items={state.myHand.map((card) => ({
+              id: card.id,
+              card,
+              animateIn: true,
+              selected: discardIds.includes(card.id),
+              onClick:
+                state.subPhase === 'draw' && isMyTurn
+                  ? () => toggleDiscard(card.id)
+                  : undefined,
+            }))}
+          />
 
           {state.subPhase === 'draw' ? (
             <div className="action-bar">

@@ -9,10 +9,13 @@ interface PlayingCardProps {
   disabled?: boolean;
   highlight?: boolean;
   animateIn?: boolean;
+  playIn?: boolean;
   flipIn?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'lg';
   onClick?: () => void;
   badge?: string;
+  className?: string;
+  style?: React.CSSProperties;
 }
 
 export const PlayingCard: React.FC<PlayingCardProps> = ({
@@ -22,10 +25,13 @@ export const PlayingCard: React.FC<PlayingCardProps> = ({
   disabled = false,
   highlight = false,
   animateIn = false,
+  playIn = false,
   flipIn = false,
   size = 'md',
   onClick,
   badge,
+  className,
+  style,
 }) => {
   const classes = [
     'trump-card',
@@ -35,8 +41,10 @@ export const PlayingCard: React.FC<PlayingCardProps> = ({
     disabled ? 'trump-card--disabled' : '',
     highlight ? 'trump-card--highlight' : '',
     animateIn ? 'trump-card--enter' : '',
+    playIn ? 'trump-card--play-in' : '',
     flipIn ? 'trump-card--flip' : '',
     onClick && !disabled ? 'trump-card--clickable' : '',
+    className ?? '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -46,6 +54,7 @@ export const PlayingCard: React.FC<PlayingCardProps> = ({
       <button
         type="button"
         className={classes}
+        style={style}
         onClick={!disabled ? onClick : undefined}
         disabled={disabled && !onClick}
         aria-label="裏向きのカード"
@@ -62,6 +71,7 @@ export const PlayingCard: React.FC<PlayingCardProps> = ({
     <button
       type="button"
       className={classes}
+      style={style}
       onClick={!disabled ? onClick : undefined}
       disabled={disabled && !onClick}
       aria-label={`${symbol}${rankText}`}

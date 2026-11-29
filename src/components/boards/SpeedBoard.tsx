@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { canPlaceOnSpeedPile, type SpeedClientState } from '../../games/speed';
+import { DeckPile, TableCardPile } from '../CardTableVisuals';
 import { PlayingCard } from '../PlayingCard';
 import './SpeedLocalBoard.css';
 
@@ -159,6 +160,7 @@ export const SpeedBoard: React.FC<SpeedBoardProps> = ({
           ) : (
             <>
               <div className="speed-local-piles">
+                <DeckPile count={state.opponent.drawPileCount} size="xs" showCountBadge />
                 {([0, 1] as const).map((pileIdx) => {
                   const pileCard = state.centerPiles[pileIdx];
                   return (
@@ -166,15 +168,16 @@ export const SpeedBoard: React.FC<SpeedBoardProps> = ({
                       key={pileIdx}
                       className={`speed-local-pile-wrap ${hasAnySelection ? 'selectable' : ''}`}
                     >
-                      <PlayingCard
+                      <TableCardPile
                         card={pileCard}
                         size="lg"
-                        animateIn
+                        underlayCount={2}
                         onClick={hasAnySelection ? () => handleLocalPileClick(pileIdx) : undefined}
                       />
                     </div>
                   );
                 })}
+                <DeckPile count={state.me.drawPileCount} size="xs" showCountBadge />
               </div>
               <div className="speed-local-log">
                 {hasAnySelection ? '出す台札をタップ' : state.lastLog}
@@ -203,20 +206,46 @@ export const SpeedBoard: React.FC<SpeedBoardProps> = ({
       <div className="log-banner">{state.lastLog}</div>
 
       <div className="speed-center-piles">
+        <div className="speed-pile-slot">
+          <div className="speed-pile-label">相手山札</div>
+          <DeckPile count={state.opponent.drawPileCount} size="xs" showCountBadge />
+        </div>
         {[0, 1].map((idx) => {
           const pileIdx = idx as 0 | 1;
           return (
             <div key={pileIdx} className="speed-pile-slot">
               <div className="speed-pile-label">台札 {pileIdx + 1}</div>
-              <PlayingCard
+              <TableCardPile
                 card={state.centerPiles[pileIdx]}
                 size="lg"
-                animateIn
+                underlayCount={2}
                 onClick={activeSelectedId ? () => handlePileClick(pileIdx) : undefined}
               />
             </div>
           );
         })}
+        <div className="speed-pile-slot">
+          <div className="speed-pile-label">自分山札</div>
+          <DeckPile
+            count={state.me.drawPileCount}
+            size="xs"
+            showCountBadge
+            disabled={
+              state.phase !== 'playing' ||
+              state.rules.autoRefill ||
+              !state.me.fieldHand.some((c) => c === null) ||
+              state.me.drawPileCount <= 0
+            }
+            onClick={
+              state.phase === 'playing' &&
+              !state.rules.autoRefill &&
+              state.me.fieldHand.some((c) => c === null) &&
+              state.me.drawPileCount > 0
+                ? () => onAction({ type: 'refill' })
+                : undefined
+            }
+          />
+        </div>
       </div>
 
       {state.phase === 'playing' ? (
