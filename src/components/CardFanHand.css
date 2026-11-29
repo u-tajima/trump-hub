@@ -2,39 +2,45 @@
    扇状（ファン）手札・場のスタック・山札厚み演出
    ========================================================= */
 
-.card-fan-scroll {
+.card-fan-wrap {
   width: 100%;
-  overflow-x: auto;
-  overflow-y: visible;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-  padding: 28px 14px 22px;
-  touch-action: pan-x pan-y;
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 6px 14px;
 }
 
-.card-fan-scroll--compact {
-  padding: 22px 12px 18px;
+.card-fan-wrap--compact {
+  padding: 16px 4px 12px;
+}
+
+.card-fan-wrap--multi {
+  padding-top: 16px;
+  padding-bottom: 12px;
 }
 
 .card-fan-track {
   display: flex;
   align-items: flex-end;
-  width: max-content;
-  margin: 0 auto;
+  justify-content: center;
+  max-width: 100%;
+}
+
+.card-fan-track--back {
+  margin-bottom: -36px;
 }
 
 .card-fan-slot {
   position: relative;
   flex-shrink: 0;
-  transform-origin: center 115%;
+  transform-origin: center 125%;
   transform: translateY(var(--fan-y, 0px)) rotate(var(--fan-deg, 0deg));
   z-index: var(--fan-z, 1);
   transition:
-    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 0.18s ease,
-    opacity 0.18s ease,
-    margin-left 0.2s ease;
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.16s ease,
+    margin-left 0.18s ease;
   will-change: transform;
 }
 
@@ -42,20 +48,31 @@
   margin-left: var(--fan-overlap, -8px);
 }
 
-/* 選択不可（出せない）カード：少し沈んでトーンダウン */
+/* 選択不可（出せない）カード：数字とスートは読めるまま落ち着いたグレー調に落とす */
 .card-fan-slot.is-disabled {
-  transform: translateY(calc(var(--fan-y, 0px) + 6px)) rotate(var(--fan-deg, 0deg));
+  transform: translateY(calc(var(--fan-y, 0px) + 4px)) rotate(var(--fan-deg, 0deg));
 }
 
 .card-fan-slot.is-disabled .trump-card {
-  opacity: 0.48;
-  filter: saturate(0.55) brightness(0.84);
+  opacity: 1;
+  background: linear-gradient(180deg, #cbd5e1 0%, #94a3b8 100%);
+  border-color: #64748b;
+  filter: saturate(0.75);
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.32);
+}
+
+/* 扇状手札では深く重なっても左上インデックスがくっきり見えるよう強化 */
+.card-fan-slot .trump-card {
+  box-shadow: -2px 3px 8px rgba(0, 0, 0, 0.38);
+}
+
+.card-fan-slot .trump-card-corner:not(.bottom) {
+  padding-left: 1px;
 }
 
 /* ハイライト（出せるカード）：ほんのり浮いて視認性アップ */
 .card-fan-slot.is-highlight:not(.is-selected) {
-  transform: translateY(calc(var(--fan-y, 0px) - 4px)) rotate(var(--fan-deg, 0deg));
+  transform: translateY(calc(var(--fan-y, 0px) - 5px)) rotate(var(--fan-deg, 0deg));
 }
 
 /* ホバー（マウス・トラックパッド環境） */
@@ -64,14 +81,14 @@
     transform: translateY(calc(var(--fan-y, 0px) - 10px))
       rotate(calc(var(--fan-deg, 0deg) * 0.45))
       scale(1.03);
-    z-index: 45;
+    z-index: 80;
   }
 }
 
 /* 選択中カード：最前面・傾き0°・浮き上がり・ゴールド光彩 */
 .card-fan-slot.is-selected {
   transform: translateY(-18px) rotate(0deg) scale(1.06);
-  z-index: 60;
+  z-index: 95;
 }
 
 .card-fan-slot.is-selected .trump-card {
@@ -88,11 +105,11 @@
 }
 
 /* シャッフル演出（ババ抜き等） */
-.card-fan-scroll.hand-shuffling .card-fan-slot:nth-child(odd) .trump-card {
+.card-fan-wrap.hand-shuffling .card-fan-slot:nth-child(odd) .trump-card {
   animation: riffleLeft 0.5s ease-in-out;
 }
 
-.card-fan-scroll.hand-shuffling .card-fan-slot:nth-child(even) .trump-card {
+.card-fan-wrap.hand-shuffling .card-fan-slot:nth-child(even) .trump-card {
   animation: riffleRight 0.5s ease-in-out;
 }
 
@@ -315,8 +332,8 @@
    タブレット・大画面レスポンシブ調整 (720px〜)
    ========================================================= */
 @media (min-width: 720px) {
-  .card-fan-scroll {
-    padding: 30px 18px 24px;
+  .card-fan-wrap {
+    padding: 24px 12px 18px;
   }
 
   .table-pile-underlay--sm {
