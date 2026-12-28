@@ -1625,6 +1625,34 @@ export const GAME_REGISTRY: { [K in GameId]: GameMeta<K> } = {
       },
     ],
   },
+  barricade: {
+    id: 'barricade',
+    category: 'board',
+    name: 'バリケード',
+    subtitle: '白い障害物で進路を塞ぎ合う迷路レース！',
+    icon: 'shield',
+    minPlayers: 2,
+    maxPlayers: 4,
+    isPerfectInfo: true,
+    localPlayMode: 'direct',
+    description:
+      '3Dサイコロを振って頂上ゴールを目指す2〜4人ボードゲーム！白いバリケードにぴったり止まると、好きなマスへ移動してライバルの進路を妨害できます。',
+    defaultRules: {
+      piecesPerPlayer: 5,
+    },
+    ruleFields: [
+      {
+        key: 'piecesPerPlayer',
+        label: '各自の持ち駒数',
+        description: '3個はサクッと短時間、5個は公式標準ルール',
+        type: 'select',
+        options: [
+          { value: 3, label: '3個（クイック）' },
+          { value: 5, label: '5個（公式標準）' },
+        ],
+      },
+    ],
+  },
   coinsoccer: {
     id: 'coinsoccer',
     category: 'action',

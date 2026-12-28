@@ -32,6 +32,13 @@ import { applyLiarsDiceAction, computeLiarsDiceBotAction, initLiarsDice, sanitiz
 import { applyMancalaAction, computeMancalaBotAction, initMancala } from '../mancala';
 import { applyYachtAction, computeYachtBotAction, evaluateYachtCategory, initYacht } from '../yacht';
 import { applyBackgammonAction, computeBackgammonBotAction, initBackgammon } from '../backgammon';
+import {
+  applyBarricadeAction,
+  BARRICADE_BOARD,
+  computeBarricadeBotAction,
+  computeBarricadeValidMoves,
+  initBarricade,
+} from '../barricade';
 import { applyCheckersAction, computeCheckersBotAction, initCheckers } from '../checkers';
 import { applyCoinSoccerAction, computeCoinSoccerBotAction, initCoinSoccer } from '../coinSoccer';
 import { applyCrokinoleAction, computeCrokinoleBotAction, initCrokinole } from '../crokinole';
@@ -633,6 +640,7 @@ describe('Perfect Information Local Pass-and-Play', () => {
     expect(perfectIds).toEqual([
       'airhockey',
       'backgammon',
+      'barricade',
       'cardshogi',
       'carrom',
       'checkers',
@@ -1362,7 +1370,7 @@ describe('9 new games engines (Hex, Checkers, Backgammon, GunjinShogi, CoinSocce
 
   it('provides complete structured rule guides for all registered games', () => {
     const allIds = Object.keys(GAME_REGISTRY) as (keyof typeof GAME_REGISTRY)[];
-    expect(allIds.length).toBeGreaterThanOrEqual(45);
+    expect(allIds.length).toBeGreaterThanOrEqual(46);
     for (const id of allIds) {
       const guide = GAME_RULE_GUIDES[id];
       expect(guide, `missing guide for ${id}`).toBeDefined();
@@ -1437,5 +1445,75 @@ describe('9 new games engines (Hex, Checkers, Backgammon, GunjinShogi, CoinSocce
     expect(c3.winnerId).toBe('p1');
     expect(c3.winningLine.length).toBe(4);
     expect(computeConnect4_3DBotAction(initConnect4_3D(p2, { gravityMode: true }))).not.toBeNull();
+  });
+
+  it('Barricade: symmetric graph, roll/move, barricade capture & placement, goal win, and Bot', () => {
+    const p2 = makePlayers(2);
+    p2[0].isBot = true;
+    p2[1].isBot = true;
+
+    let st = initBarricade(p2, { piecesPerPlayer: 5 });
+    expect(st.pieces.length).toBe(10);
+    expect(st.barricades.length).toBe(11);
+    expect(BARRICADE_BOARD.nodes.length).toBe(112);
+
+    // 待機エリアから出目3で合法移動先があること
+    const openMoves = computeBarricadeValidMoves(st, 3);
+    expect(openMoves.length).toBeGreaterThan(0);
+
+    // サイコロ→移動の通常ターン進行（Bot駆動）
+    const rollAct = computeBarricadeBotAction(st)!;
+    expect(rollAct.type).toBe('roll');
+    st = applyBarricadeAction(st, 'p1', rollAct).state;
+    expect(st.subPhase).toBe('move');
+    const moveAct = computeBarricadeBotAction(st)!;
+    expect(moveAct.type).toBe('move');
+    st = applyBarricadeAction(st, 'p1', moveAct).state;
+    expect(st.turnIndex).toBe(1);
+
+    // バリケード奪取→最下段配置拒否→有効マス配置
+    const cap = initBarricade(p2, { piecesPerPlayer: 3 });
+    const barNode = cap.barricades[0]; // Row 1, col 8 (ゴール直前)
+    const adjToBar = BARRICADE_BOARD.nodes[barNode].neighbors.find((n) => !BARRICADE_BOARD.nodes[n].isGoal)!;
+    cap.pieces[0].nodeId = adjToBar;
+    cap.subPhase = 'move';
+    cap.dice = 1;
+    cap.validMoves = computeBarricadeValidMoves(cap, 1);
+    const capRes = applyBarricadeAction(cap, 'p1', {
+      type: 'move',
+      payload: { pieceId: cap.pieces[0].id, toNodeId: barNode },
+    });
+    expect(capRes.error).toBeUndefined();
+    expect(capRes.state.subPhase).toBe('placeBarricade');
+
+    // 最下段（スタート行）にはバリケードを置けない
+    const bottomNode = BARRICADE_BOARD.nodes.find((n) => n.isBottomRow)!.id;
+    const badPlace = applyBarricadeAction(capRes.state, 'p1', {
+      type: 'placeBarricade',
+      payload: { nodeId: bottomNode },
+    });
+    expect(badPlace.error).toBeDefined();
+
+    // Bot が有効な配置先を返して配置完了できる
+    const botPlace = computeBarricadeBotAction(capRes.state)!;
+    expect(botPlace.type).toBe('placeBarricade');
+    const placed = applyBarricadeAction(capRes.state, 'p1', botPlace);
+    expect(placed.error).toBeUndefined();
+    expect(placed.state.barricades.length).toBe(11);
+    expect(placed.state.subPhase).toBe('roll');
+
+    // ゴール直前（バリケード除去済み）から出目1で頂上ゴール即勝利
+    const goalTest = initBarricade(p2, { piecesPerPlayer: 3 });
+    goalTest.barricades = goalTest.barricades.filter((id) => id !== barNode);
+    goalTest.pieces[0].nodeId = barNode;
+    goalTest.subPhase = 'move';
+    goalTest.dice = 1;
+    goalTest.validMoves = computeBarricadeValidMoves(goalTest, 1);
+    const winRes = applyBarricadeAction(goalTest, 'p1', {
+      type: 'move',
+      payload: { pieceId: goalTest.pieces[0].id, toNodeId: BARRICADE_BOARD.goalNodeId },
+    });
+    expect(winRes.state.phase).toBe('finished');
+    expect(winRes.state.winnerId).toBe('p1');
   });
 });

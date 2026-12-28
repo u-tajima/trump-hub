@@ -34,6 +34,7 @@ export type GameId =
   | 'hexpush'
   | 'hasamishogi'
   | 'connect4_3d'
+  | 'barricade'
   | 'carrom'
   | 'airhockey'
   | 'coinsoccer'
@@ -299,6 +300,10 @@ export interface Connect4_3DRules {
   gravityMode: boolean;      // ON: 下の層から積み上がる（スコアフォー式） / OFF: どの層にも自由配置
 }
 
+export interface BarricadeRules {
+  piecesPerPlayer: 3 | 5;    // 各自の持ち駒数（3個クイック / 5個公式標準）
+}
+
 export type GameRulesMap = {
   scoreboard: ScoreBoardRoomRules;
   daifugo: DaifugoRules;
@@ -333,6 +338,7 @@ export type GameRulesMap = {
   hexpush: HexPushRules;
   hasamishogi: HasamiShogiRules;
   connect4_3d: Connect4_3DRules;
+  barricade: BarricadeRules;
   carrom: CarromRules;
   airhockey: AirHockeyRules;
   coinsoccer: CoinSoccerRules;
