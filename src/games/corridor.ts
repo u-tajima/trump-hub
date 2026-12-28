@@ -5,26 +5,30 @@ export interface CorridorCoord {
   col: number;
 }
 
+export type CorridorSide = 0 | 1 | 2 | 3; // 0:下→上, 1:上→下, 2:左→右, 3:右→左
+export type CorridorGoalMode = 'classic' | 'crown';
+
 export interface CorridorPlayerState {
   id: string;
   name: string;
   isBot: boolean;
-  side: 0 | 1; // 0: 下スタート -> row 0 ゴール, 1: 上スタート -> row N-1 ゴール
+  side: CorridorSide;
   pos: CorridorCoord;
   wallsLeft: number;
 }
 
 export type CorridorLastAction =
-  | { kind: 'move'; side: 0 | 1; from: CorridorCoord; to: CorridorCoord }
-  | { kind: 'wall'; side: 0 | 1; orientation: 'h' | 'v'; row: number; col: number };
+  | { kind: 'move'; side: CorridorSide; from: CorridorCoord; to: CorridorCoord }
+  | { kind: 'wall'; side: CorridorSide; orientation: 'h' | 'v'; row: number; col: number };
 
 export interface CorridorInternalState {
   rules: CorridorRules;
   boardSize: 7 | 9;
-  players: [CorridorPlayerState, CorridorPlayerState];
+  goalMode: CorridorGoalMode;
+  players: CorridorPlayerState[];
   hWalls: boolean[][]; // (N-1) x (N-1)
   vWalls: boolean[][]; // (N-1) x (N-1)
-  turnIndex: 0 | 1;
+  turnIndex: number;
   moveCount: number;
   lastAction: CorridorLastAction | null;
   winnerId: string | null;
@@ -54,6 +58,22 @@ function isValidInt(v: unknown, min: number, maxExclusive: number): v is number 
   return typeof v === 'number' && Number.isInteger(v) && v >= min && v < maxExclusive;
 }
 
+export function isCorridorGoalCell(
+  n: number,
+  goalMode: CorridorGoalMode,
+  side: CorridorSide,
+  pos: CorridorCoord
+): boolean {
+  if (goalMode === 'crown') {
+    const mid = Math.floor(n / 2);
+    return pos.row === mid && pos.col === mid;
+  }
+  if (side === 0) return pos.row === 0;
+  if (side === 1) return pos.row === n - 1;
+  if (side === 2) return pos.col === n - 1;
+  return pos.col === 0;
+}
+
 /**
  * 隣接する2マス (r1,c1) - (r2,c2) の間に壁があるか判定
  */
@@ -72,36 +92,33 @@ export function isBlockedByWall(
 
   const wallN = n - 1;
   if (dr === 1) {
-    // 下へ: hWalls[r1][c1] または hWalls[r1][c1 - 1]
     return (c1 < wallN && hWalls[r1][c1]) || (c1 > 0 && hWalls[r1][c1 - 1]);
   }
   if (dr === -1) {
-    // 上へ: hWalls[r2][c1] または hWalls[r2][c1 - 1]
     return (c1 < wallN && hWalls[r2][c1]) || (c1 > 0 && hWalls[r2][c1 - 1]);
   }
   if (dc === 1) {
-    // 右へ: vWalls[r1][c1] または vWalls[r1 - 1][c1]
     return (r1 < wallN && vWalls[r1][c1]) || (r1 > 0 && vWalls[r1 - 1][c1]);
   }
-  // 左へ: vWalls[r1][c2] または vWalls[r1 - 1][c2]
   return (r1 < wallN && vWalls[r1][c2]) || (r1 > 0 && vWalls[r1 - 1][c2]);
 }
 
 /**
- * 駒の合法移動先を列挙（相手駒へのストレートジャンプ・壁/盤外時の斜め回避ジャンプ対応）
+ * 駒の合法移動先を列挙（2〜4人対応：対面ストレートジャンプ＆壁/盤端/他駒時の斜め回避ジャンプ）
  */
 export function getValidPawnMoves(
   n: number,
   hWalls: boolean[][],
   vWalls: boolean[][],
   myPos: CorridorCoord,
-  oppPos: CorridorCoord
+  otherPositions: CorridorCoord[]
 ): CorridorCoord[] {
+  const occupied = new Set<string>(otherPositions.map((p) => `${p.row},${p.col}`));
   const moves: CorridorCoord[] = [];
   const seen = new Set<string>();
   const add = (r: number, c: number) => {
     const key = `${r},${c}`;
-    if (!seen.has(key)) {
+    if (!seen.has(key) && !occupied.has(key)) {
       seen.add(key);
       moves.push({ row: r, col: c });
     }
@@ -113,19 +130,22 @@ export function getValidPawnMoves(
     if (!inBoard(n, nr, nc)) continue;
     if (isBlockedByWall(n, hWalls, vWalls, myPos.row, myPos.col, nr, nc)) continue;
 
-    // 相手駒と隣接していない場合
-    if (nr !== oppPos.row || nc !== oppPos.col) {
+    if (!occupied.has(`${nr},${nc}`)) {
       add(nr, nc);
       continue;
     }
 
-    // 相手駒と隣接している場合：奥へストレートジャンプ可能か確認
+    // 他プレイヤーの駒と隣接：奥が空いていて壁がなければストレートジャンプ
     const jr = nr + dr;
     const jc = nc + dc;
-    if (inBoard(n, jr, jc) && !isBlockedByWall(n, hWalls, vWalls, nr, nc, jr, jc)) {
+    if (
+      inBoard(n, jr, jc) &&
+      !occupied.has(`${jr},${jc}`) &&
+      !isBlockedByWall(n, hWalls, vWalls, nr, nc, jr, jc)
+    ) {
       add(jr, jc);
     } else {
-      // 奥が盤外または壁なら左右（直交方向）への斜め回避ジャンプ
+      // 奥が盤外・壁・別の他プレイヤー駒なら左右（直交方向）へ斜め回避ジャンプ
       const sideDirs: [number, number][] =
         dr !== 0
           ? [
@@ -139,7 +159,11 @@ export function getValidPawnMoves(
       for (const [sdr, sdc] of sideDirs) {
         const sr = nr + sdr;
         const sc = nc + sdc;
-        if (inBoard(n, sr, sc) && !isBlockedByWall(n, hWalls, vWalls, nr, nc, sr, sc)) {
+        if (
+          inBoard(n, sr, sc) &&
+          !occupied.has(`${sr},${sc}`) &&
+          !isBlockedByWall(n, hWalls, vWalls, nr, nc, sr, sc)
+        ) {
           add(sr, sc);
         }
       }
@@ -150,16 +174,17 @@ export function getValidPawnMoves(
 }
 
 /**
- * BFS で指定位置から targetRow までの最短歩数を計算（到達不能なら null）
+ * BFS で指定位置からゴール（対辺または中央王冠マス）までの最短歩数を計算（到達不能なら null）
  */
-export function shortestPathToRow(
+export function shortestPathToGoal(
   n: number,
   hWalls: boolean[][],
   vWalls: boolean[][],
   start: CorridorCoord,
-  targetRow: number
+  goalMode: CorridorGoalMode,
+  side: CorridorSide
 ): number | null {
-  if (start.row === targetRow) return 0;
+  if (isCorridorGoalCell(n, goalMode, side, start)) return 0;
 
   const visited = new Uint8Array(n * n);
   const queueR = new Int8Array(n * n);
@@ -187,7 +212,7 @@ export function shortestPathToRow(
       const idx = nr * n + nc;
       if (visited[idx]) continue;
       if (isBlockedByWall(n, hWalls, vWalls, r, c, nr, nc)) continue;
-      if (nr === targetRow) return d + 1;
+      if (isCorridorGoalCell(n, goalMode, side, { row: nr, col: nc })) return d + 1;
       visited[idx] = 1;
       queueR[tail] = nr;
       queueC[tail] = nc;
@@ -200,14 +225,14 @@ export function shortestPathToRow(
 }
 
 /**
- * 壁が幾何学的＆BFS完全封鎖禁止ルールを満たすか判定
+ * 壁が幾何学的＆全プレイヤーBFS完全封鎖禁止ルールを満たすか判定
  */
 export function canPlaceWall(
   n: number,
   hWalls: boolean[][],
   vWalls: boolean[][],
-  p0Pos: CorridorCoord,
-  p1Pos: CorridorCoord,
+  players: Pick<CorridorPlayerState, 'pos' | 'side'>[],
+  goalMode: CorridorGoalMode,
   orientation: 'h' | 'v',
   row: number,
   col: number
@@ -221,9 +246,9 @@ export function canPlaceWall(
     if (col < wallN - 1 && hWalls[row][col + 1]) return false;
 
     hWalls[row][col] = true;
-    const ok =
-      shortestPathToRow(n, hWalls, vWalls, p0Pos, 0) !== null &&
-      shortestPathToRow(n, hWalls, vWalls, p1Pos, n - 1) !== null;
+    const ok = players.every(
+      (p) => shortestPathToGoal(n, hWalls, vWalls, p.pos, goalMode, p.side) !== null
+    );
     hWalls[row][col] = false;
     return ok;
   } else {
@@ -232,9 +257,9 @@ export function canPlaceWall(
     if (row < wallN - 1 && vWalls[row + 1][col]) return false;
 
     vWalls[row][col] = true;
-    const ok =
-      shortestPathToRow(n, hWalls, vWalls, p0Pos, 0) !== null &&
-      shortestPathToRow(n, hWalls, vWalls, p1Pos, n - 1) !== null;
+    const ok = players.every(
+      (p) => shortestPathToGoal(n, hWalls, vWalls, p.pos, goalMode, p.side) !== null
+    );
     vWalls[row][col] = false;
     return ok;
   }
@@ -244,54 +269,91 @@ function cloneGrid(grid: boolean[][]): boolean[][] {
   return grid.map((row) => [...row]);
 }
 
+function startPosForSide(n: number, side: CorridorSide): CorridorCoord {
+  const mid = Math.floor(n / 2);
+  if (side === 0) return { row: n - 1, col: mid };
+  if (side === 1) return { row: 0, col: mid };
+  if (side === 2) return { row: mid, col: 0 };
+  return { row: mid, col: n - 1 };
+}
+
+function resolveInitialWalls(wallsPerPlayer: 6 | 10, playerCount: number): number {
+  if (playerCount <= 2) return wallsPerPlayer;
+  if (playerCount === 3) return wallsPerPlayer === 6 ? 4 : 6;
+  return wallsPerPlayer === 6 ? 3 : 5;
+}
+
 export function initCorridor(
   playersInfo: PlayerInfo[],
   rules: CorridorRules
 ): CorridorInternalState {
   const n: 7 | 9 = rules.boardSize === 7 ? 7 : 9;
   const wallsPerPlayer: 6 | 10 = rules.wallsPerPlayer === 6 ? 6 : 10;
-  const mid = Math.floor(n / 2);
+  const requestedMode = rules.goalMode ?? 'auto';
 
-  const p0 = playersInfo[0] ?? {
-    id: 'p0',
-    name: 'プレイヤー1',
-    isHost: true,
-    isBot: false,
-    connected: true,
-  };
-  const p1 = playersInfo[1] ?? {
-    id: 'bot-1',
-    name: 'CPU',
-    isHost: false,
-    isBot: true,
-    connected: true,
-  };
+  const activeInfos: PlayerInfo[] =
+    playersInfo.length >= 2
+      ? playersInfo.slice(0, 4)
+      : [
+          playersInfo[0] ?? {
+            id: 'p0',
+            name: 'プレイヤー1',
+            isHost: true,
+            isBot: false,
+            connected: true,
+          },
+          {
+            id: 'bot-1',
+            name: 'CPU',
+            isHost: false,
+            isBot: true,
+            connected: true,
+          },
+        ];
+
+  const goalMode: CorridorGoalMode =
+    requestedMode === 'crown'
+      ? 'crown'
+      : requestedMode === 'classic'
+        ? 'classic'
+        : activeInfos.length >= 3
+          ? 'crown'
+          : 'classic';
+
+  const initialWalls = resolveInitialWalls(wallsPerPlayer, activeInfos.length);
+
+  // 4人対戦時は時計回り（下→左→上→右）に配置すると自然な手番順になる
+  const sideOrder: CorridorSide[] =
+    activeInfos.length === 2
+      ? [0, 1]
+      : activeInfos.length === 3
+        ? [0, 2, 1]
+        : [0, 2, 1, 3];
+
+  const players: CorridorPlayerState[] = activeInfos.map((info, idx) => {
+    const side = sideOrder[idx] ?? (idx as CorridorSide);
+    return {
+      id: info.id,
+      name: info.name,
+      isBot: info.isBot,
+      side,
+      pos: startPosForSide(n, side),
+      wallsLeft: initialWalls,
+    };
+  });
 
   const wallN = n - 1;
   const hWalls = Array.from({ length: wallN }, () => Array<boolean>(wallN).fill(false));
   const vWalls = Array.from({ length: wallN }, () => Array<boolean>(wallN).fill(false));
 
+  const goalText =
+    goalMode === 'crown' ? '中央の王冠マスを目指せ！' : '反対側のゴール辺を目指せ！';
+
   return {
-    rules: { boardSize: n, wallsPerPlayer },
+    rules: { boardSize: n, wallsPerPlayer, goalMode: requestedMode },
     boardSize: n,
-    players: [
-      {
-        id: p0.id,
-        name: p0.name,
-        isBot: p0.isBot,
-        side: 0,
-        pos: { row: n - 1, col: mid },
-        wallsLeft: wallsPerPlayer,
-      },
-      {
-        id: p1.id,
-        name: p1.name,
-        isBot: p1.isBot,
-        side: 1,
-        pos: { row: 0, col: mid },
-        wallsLeft: wallsPerPlayer,
-      },
-    ],
+    goalMode,
+    players,
     hWalls,
     vWalls,
     turnIndex: 0,
@@ -299,7 +361,7 @@ export function initCorridor(
     lastAction: null,
     winnerId: null,
     phase: 'playing',
-    lastLog: `${p0.name} の先手でレース開始！（上端ゴールを目指せ）`,
+    lastLog: `${players[0].name} の先手でレース開始！（${goalText}）`,
   };
 }
 
@@ -313,14 +375,12 @@ export function applyCorridorAction(
   }
 
   const current = state.players[state.turnIndex];
-  if (current.id !== playerId) {
+  if (!current || current.id !== playerId) {
     return { state, error: 'あなたの手番ではありません' };
   }
 
   const n = state.boardSize;
-  const side = current.side;
-  const oppSide: 0 | 1 = side === 0 ? 1 : 0;
-  const opponent = state.players[oppSide];
+  const nextTurnIndex = (state.turnIndex + 1) % state.players.length;
 
   if (action.type === 'move') {
     const payload = action.payload as { row?: unknown; col?: unknown } | undefined;
@@ -328,31 +388,33 @@ export function applyCorridorAction(
       return { state, error: '移動座標が不正です' };
     }
     const { row, col } = payload;
-    const legal = getValidPawnMoves(n, state.hWalls, state.vWalls, current.pos, opponent.pos);
+    const otherPositions = state.players
+      .filter((_, idx) => idx !== state.turnIndex)
+      .map((p) => p.pos);
+    const legal = getValidPawnMoves(n, state.hWalls, state.vWalls, current.pos, otherPositions);
     if (!legal.some((m) => m.row === row && m.col === col)) {
       return { state, error: 'そこへは移動できません' };
     }
 
     const from = { ...current.pos };
-    const nextPlayers: [CorridorPlayerState, CorridorPlayerState] = [
-      { ...state.players[0], pos: { ...state.players[0].pos } },
-      { ...state.players[1], pos: { ...state.players[1].pos } },
-    ];
-    nextPlayers[side].pos = { row, col };
+    const nextPlayers = state.players.map((p, idx) =>
+      idx === state.turnIndex ? { ...p, pos: { row, col } } : { ...p, pos: { ...p.pos } }
+    );
 
-    const goalRow = side === 0 ? 0 : n - 1;
-    const reachedGoal = row === goalRow;
-
+    const reachedGoal = isCorridorGoalCell(n, state.goalMode, current.side, { row, col });
     if (reachedGoal) {
       return {
         state: {
           ...state,
           players: nextPlayers,
           moveCount: state.moveCount + 1,
-          lastAction: { kind: 'move', side, from, to: { row, col } },
+          lastAction: { kind: 'move', side: current.side, from, to: { row, col } },
           winnerId: current.id,
           phase: 'finished',
-          lastLog: `${current.name} がゴールに到達し勝利！`,
+          lastLog:
+            state.goalMode === 'crown'
+              ? `${current.name} が中央の王冠に到達し勝利！`
+              : `${current.name} がゴール辺に到達し勝利！`,
         },
       };
     }
@@ -361,9 +423,9 @@ export function applyCorridorAction(
       state: {
         ...state,
         players: nextPlayers,
-        turnIndex: oppSide,
+        turnIndex: nextTurnIndex,
         moveCount: state.moveCount + 1,
-        lastAction: { kind: 'move', side, from, to: { row, col } },
+        lastAction: { kind: 'move', side: current.side, from, to: { row, col } },
         lastLog: `${current.name} が駒を進めました`,
       },
     };
@@ -391,16 +453,7 @@ export function applyCorridorAction(
     const nextV = cloneGrid(state.vWalls);
 
     if (
-      !canPlaceWall(
-        n,
-        nextH,
-        nextV,
-        state.players[0].pos,
-        state.players[1].pos,
-        orientation,
-        row,
-        col
-      )
+      !canPlaceWall(n, nextH, nextV, state.players, state.goalMode, orientation, row, col)
     ) {
       return { state, error: '重なり・交差または完全封鎖となるため壁を置けません' };
     }
@@ -408,11 +461,11 @@ export function applyCorridorAction(
     if (orientation === 'h') nextH[row][col] = true;
     else nextV[row][col] = true;
 
-    const nextPlayers: [CorridorPlayerState, CorridorPlayerState] = [
-      { ...state.players[0], pos: { ...state.players[0].pos } },
-      { ...state.players[1], pos: { ...state.players[1].pos } },
-    ];
-    nextPlayers[side].wallsLeft -= 1;
+    const nextPlayers = state.players.map((p, idx) =>
+      idx === state.turnIndex
+        ? { ...p, pos: { ...p.pos }, wallsLeft: p.wallsLeft - 1 }
+        : { ...p, pos: { ...p.pos } }
+    );
 
     return {
       state: {
@@ -420,10 +473,10 @@ export function applyCorridorAction(
         players: nextPlayers,
         hWalls: nextH,
         vWalls: nextV,
-        turnIndex: oppSide,
+        turnIndex: nextTurnIndex,
         moveCount: state.moveCount + 1,
-        lastAction: { kind: 'wall', side, orientation, row, col },
-        lastLog: `${current.name} が${orientation === 'h' ? '横壁' : '縦壁'}を置きました（残${nextPlayers[side].wallsLeft}）`,
+        lastAction: { kind: 'wall', side: current.side, orientation, row, col },
+        lastLog: `${current.name} が${orientation === 'h' ? '横壁' : '縦壁'}を置きました（残${nextPlayers[state.turnIndex].wallsLeft}）`,
       },
     };
   }
@@ -437,11 +490,14 @@ export function sanitizeCorridorState(
 ): CorridorClientState {
   const n = state.boardSize;
   const current = state.players[state.turnIndex];
-  const opponent = state.players[state.turnIndex === 0 ? 1 : 0];
-  const isTurnPlayer = state.phase === 'playing' && current.id === playerId;
+  const isTurnPlayer = state.phase === 'playing' && current?.id === playerId;
+
+  const otherPositions = state.players
+    .filter((_, idx) => idx !== state.turnIndex)
+    .map((p) => p.pos);
 
   const validMoves = isTurnPlayer
-    ? getValidPawnMoves(n, state.hWalls, state.vWalls, current.pos, opponent.pos)
+    ? getValidPawnMoves(n, state.hWalls, state.vWalls, current.pos, otherPositions)
     : [];
 
   const validHWalls: CorridorCoord[] = [];
@@ -453,32 +509,10 @@ export function sanitizeCorridorState(
     const wallN = n - 1;
     for (let r = 0; r < wallN; r++) {
       for (let c = 0; c < wallN; c++) {
-        if (
-          canPlaceWall(
-            n,
-            hCopy,
-            vCopy,
-            state.players[0].pos,
-            state.players[1].pos,
-            'h',
-            r,
-            c
-          )
-        ) {
+        if (canPlaceWall(n, hCopy, vCopy, state.players, state.goalMode, 'h', r, c)) {
           validHWalls.push({ row: r, col: c });
         }
-        if (
-          canPlaceWall(
-            n,
-            hCopy,
-            vCopy,
-            state.players[0].pos,
-            state.players[1].pos,
-            'v',
-            r,
-            c
-          )
-        ) {
+        if (canPlaceWall(n, hCopy, vCopy, state.players, state.goalMode, 'v', r, c)) {
           validVWalls.push({ row: r, col: c });
         }
       }
@@ -499,43 +533,56 @@ export function computeCorridorBotAction(
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
-  if (!bot.isBot) return null;
+  if (!bot?.isBot) return null;
 
   const n = state.boardSize;
-  const botSide = bot.side;
-  const oppSide: 0 | 1 = botSide === 0 ? 1 : 0;
-  const opp = state.players[oppSide];
-  const botGoalRow = botSide === 0 ? 0 : n - 1;
-  const oppGoalRow = oppSide === 0 ? 0 : n - 1;
-
-  const legalMoves = getValidPawnMoves(n, state.hWalls, state.vWalls, bot.pos, opp.pos);
+  const mid = Math.floor(n / 2);
+  const others = state.players.filter((_, idx) => idx !== state.turnIndex);
+  const legalMoves = getValidPawnMoves(
+    n,
+    state.hWalls,
+    state.vWalls,
+    bot.pos,
+    others.map((o) => o.pos)
+  );
   if (legalMoves.length === 0) return null;
 
   // 1. 即ゴールできるなら迷わず移動
-  const winMove = legalMoves.find((m) => m.row === botGoalRow);
+  const winMove = legalMoves.find((m) => isCorridorGoalCell(n, state.goalMode, bot.side, m));
   if (winMove) {
     return { type: 'move', payload: { row: winMove.row, col: winMove.col } };
   }
 
-  const curMyDist = shortestPathToRow(n, state.hWalls, state.vWalls, bot.pos, botGoalRow) ?? 99;
-  const curOppDist = shortestPathToRow(n, state.hWalls, state.vWalls, opp.pos, oppGoalRow) ?? 99;
-  const curDiff = curOppDist - curMyDist;
+  const curMyDist =
+    shortestPathToGoal(n, state.hWalls, state.vWalls, bot.pos, state.goalMode, bot.side) ?? 99;
 
-  // 最短経路へ進む最良の駒移動候補を先に算出
+  // 最もゴールに近いライバルを特定
+  let leadOpp = others[0];
+  let curLeadOppDist = 99;
+  for (const o of others) {
+    const d = shortestPathToGoal(n, state.hWalls, state.vWalls, o.pos, state.goalMode, o.side) ?? 99;
+    if (d < curLeadOppDist) {
+      curLeadOppDist = d;
+      leadOpp = o;
+    }
+  }
+  const curDiff = curLeadOppDist - curMyDist;
+
+  // 最短経路へ進む最良の駒移動候補を算出
   let bestMove = legalMoves[0];
-  let bestMoveDist = Infinity;
+  let bestMoveScore = Infinity;
   for (const m of legalMoves) {
-    const d = shortestPathToRow(n, state.hWalls, state.vWalls, m, botGoalRow) ?? 99;
-    const centerBias = Math.abs(m.col - Math.floor(n / 2)) * 0.05;
+    const d = shortestPathToGoal(n, state.hWalls, state.vWalls, m, state.goalMode, bot.side) ?? 99;
+    const centerBias = (Math.abs(m.col - mid) + Math.abs(m.row - mid)) * 0.03;
     const score = d + centerBias + Math.random() * 0.02;
-    if (score < bestMoveDist) {
-      bestMoveDist = score;
+    if (score < bestMoveScore) {
+      bestMoveScore = score;
       bestMove = m;
     }
   }
 
-  // 2. 壁が残っていて相手が有利・またはゴール目前のとき、相手を最も遠回りさせる壁を検討
-  if (bot.wallsLeft > 0 && (curOppDist <= curMyDist || curOppDist <= 3)) {
+  // 2. 壁が残っていてトップ走者が有利またはゴール目前のとき、最も遠回りさせる壁を検討
+  if (bot.wallsLeft > 0 && leadOpp && (curLeadOppDist <= curMyDist || curLeadOppDist <= 3)) {
     const hCopy = cloneGrid(state.hWalls);
     const vCopy = cloneGrid(state.vWalls);
     const wallN = n - 1;
@@ -546,7 +593,6 @@ export function computeCorridorBotAction(
     for (const orientation of ['h', 'v'] as const) {
       for (let r = 0; r < wallN; r++) {
         for (let c = 0; c < wallN; c++) {
-          // 高速幾何チェック
           if (hCopy[r][c] || vCopy[r][c]) continue;
           if (orientation === 'h') {
             if ((c > 0 && hCopy[r][c - 1]) || (c < wallN - 1 && hCopy[r][c + 1])) continue;
@@ -556,22 +602,30 @@ export function computeCorridorBotAction(
             vCopy[r][c] = true;
           }
 
-          const newMyDist = shortestPathToRow(n, hCopy, vCopy, bot.pos, botGoalRow);
-          const newOppDist = shortestPathToRow(n, hCopy, vCopy, opp.pos, oppGoalRow);
+          let allReachable = true;
+          let newMyDist = 99;
+          let newMinOppDist = 99;
+          for (const p of state.players) {
+            const d = shortestPathToGoal(n, hCopy, vCopy, p.pos, state.goalMode, p.side);
+            if (d === null) {
+              allReachable = false;
+              break;
+            }
+            if (p.id === bot.id) newMyDist = d;
+            else if (d < newMinOppDist) newMinOppDist = d;
+          }
 
           if (orientation === 'h') hCopy[r][c] = false;
           else vCopy[r][c] = false;
 
-          if (newMyDist === null || newOppDist === null) continue;
+          if (!allReachable) continue;
 
-          const newDiff = newOppDist - newMyDist;
+          const newDiff = newMinOppDist - newMyDist;
           const gain = newDiff - curDiff;
 
-          // 相手を明確に遠回りさせられる壁だけ評価
-          if (newOppDist > curOppDist && gain > bestWallGain) {
-            // 相手駒に近い壁に微ボーナス
+          if (newMinOppDist > curLeadOppDist && gain > bestWallGain) {
             const prox =
-              Math.abs(r - opp.pos.row) + Math.abs(c - opp.pos.col) <= 2 ? 0.15 : 0;
+              Math.abs(r - leadOpp.pos.row) + Math.abs(c - leadOpp.pos.col) <= 2 ? 0.15 : 0;
             const adjustedGain = gain + prox + Math.random() * 0.05;
             if (adjustedGain > bestWallGain) {
               bestWallGain = adjustedGain;
@@ -582,7 +636,7 @@ export function computeCorridorBotAction(
       }
     }
 
-    const threshold = curOppDist <= 2 ? 1 : 2;
+    const threshold = curLeadOppDist <= 2 ? 1 : 2;
     if (bestWall && bestWallGain >= threshold) {
       return {
         type: 'placeWall',

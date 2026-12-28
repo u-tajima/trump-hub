@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Footprints } from 'lucide-react';
-import type { CorridorClientState } from '../../games/corridor';
+import type { CorridorClientState, CorridorSide } from '../../games/corridor';
 
 interface CorridorBoardProps {
   state: CorridorClientState;
@@ -10,6 +10,51 @@ interface CorridorBoardProps {
 
 type InteractionMode = 'move' | 'h' | 'v';
 
+const SIDE_STYLE: Record<
+  CorridorSide,
+  {
+    accent: string;
+    ring: string;
+    meta: string;
+    dotBg: string;
+    gradId: string;
+    classicGoalLabel: string;
+  }
+> = {
+  0: {
+    accent: '#f59e0b',
+    ring: '#fde047',
+    meta: '#fde68a',
+    dotBg: 'radial-gradient(circle at 35% 30%, #fde68a, #ea580c)',
+    gradId: 'corridor-p0',
+    classicGoalLabel: '上端目標',
+  },
+  1: {
+    accent: '#38bdf8',
+    ring: '#7dd3fc',
+    meta: '#bae6fd',
+    dotBg: 'radial-gradient(circle at 35% 30%, #e0f2fe, #0284c7)',
+    gradId: 'corridor-p1',
+    classicGoalLabel: '下端目標',
+  },
+  2: {
+    accent: '#22c55e',
+    ring: '#86efac',
+    meta: '#bbf7d0',
+    dotBg: 'radial-gradient(circle at 35% 30%, #dcfce7, #15803d)',
+    gradId: 'corridor-p2',
+    classicGoalLabel: '右端目標',
+  },
+  3: {
+    accent: '#f43f5e',
+    ring: '#fda4af',
+    meta: '#fecdd3',
+    dotBg: 'radial-gradient(circle at 35% 30%, #ffe4e6, #be123c)',
+    gradId: 'corridor-p3',
+    classicGoalLabel: '左端目標',
+  },
+};
+
 export const CorridorBoard: React.FC<CorridorBoardProps> = ({
   state,
   onAction,
@@ -17,12 +62,14 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
 }) => {
   const [rawMode, setRawMode] = useState<InteractionMode>('move');
   const n = state.boardSize;
+  const mid = Math.floor(n / 2);
   const wallN = n - 1;
   const current = state.players[state.turnIndex];
-  const isMyTurn = state.phase === 'playing' && current.id === state.myId;
+  const isMyTurn = state.phase === 'playing' && current?.id === state.myId;
   const winner = state.players.find((p) => p.id === state.winnerId);
+  const isCrownMode = state.goalMode === 'crown';
 
-  const canPlaceAnyWall = isMyTurn && current.wallsLeft > 0;
+  const canPlaceAnyWall = isMyTurn && (current?.wallsLeft ?? 0) > 0;
   const mode: InteractionMode =
     rawMode !== 'move' && !canPlaceAnyWall ? 'move' : rawMode;
 
@@ -64,21 +111,33 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
   const cellX = (c: number) => pad + c * step;
   const cellY = (r: number) => pad + r * step;
 
+  const activeSides = new Set(state.players.map((p) => p.side));
+
   return (
     <div className="board-container">
-      {/* プレイヤーバー */}
-      <div className="opponents-bar">
+      {/* プレイヤーバー（2〜4人対応） */}
+      <div
+        className="opponents-bar"
+        style={
+          state.players.length >= 3
+            ? {
+                display: 'grid',
+                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                gap: 6,
+              }
+            : undefined
+        }
+      >
         {state.players.map((p) => {
-          const active = state.phase === 'playing' && current.id === p.id;
-          const isP0 = p.side === 0;
-          const accent = isP0 ? '#f59e0b' : '#38bdf8';
+          const active = state.phase === 'playing' && current?.id === p.id;
+          const st = SIDE_STYLE[p.side];
           return (
             <div
               key={p.id}
               className={`opp-pill ${active ? 'active' : ''} ${
                 !isLocalPassAndPlay && p.id === state.myId ? 'me' : ''
               }`}
-              style={active ? { borderColor: accent } : undefined}
+              style={active ? { borderColor: st.accent } : undefined}
             >
               <div
                 className="opp-name"
@@ -89,17 +148,15 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                     width: 11,
                     height: 11,
                     borderRadius: '50%',
-                    background: isP0
-                      ? 'radial-gradient(circle at 35% 30%, #fde68a, #ea580c)'
-                      : 'radial-gradient(circle at 35% 30%, #e0f2fe, #0284c7)',
-                    boxShadow: `0 0 8px ${accent}`,
+                    background: st.dotBg,
+                    boxShadow: `0 0 8px ${st.accent}`,
                     flexShrink: 0,
                   }}
                 />
                 <span>{p.name}</span>
               </div>
-              <div className="opp-meta" style={{ color: isP0 ? '#fde68a' : '#bae6fd' }}>
-                {isP0 ? '上端目標' : '下端目標'}・残壁 {p.wallsLeft}
+              <div className="opp-meta" style={{ color: st.meta }}>
+                {isCrownMode ? '中央王冠' : st.classicGoalLabel}・残壁 {p.wallsLeft}
               </div>
             </div>
           );
@@ -146,6 +203,16 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                 <stop offset="48%" stopColor="#38bdf8" />
                 <stop offset="100%" stopColor="#0369a1" />
               </radialGradient>
+              <radialGradient id="corridor-p2" cx="35%" cy="28%" r="70%">
+                <stop offset="0%" stopColor="#dcfce7" />
+                <stop offset="48%" stopColor="#22c55e" />
+                <stop offset="100%" stopColor="#15803d" />
+              </radialGradient>
+              <radialGradient id="corridor-p3" cx="35%" cy="28%" r="70%">
+                <stop offset="0%" stopColor="#ffe4e6" />
+                <stop offset="48%" stopColor="#f43f5e" />
+                <stop offset="100%" stopColor="#be123c" />
+              </radialGradient>
               <linearGradient id="corridor-wall-grad" x1="0%" y1="0%" x2="100%" y2="100%">
                 <stop offset="0%" stopColor="#f6c177" />
                 <stop offset="100%" stopColor="#c47d32" />
@@ -164,27 +231,55 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
               strokeWidth={1.5}
             />
 
-            {/* ゴールライン（上端: P0ゴール = アンバー、下端: P1ゴール = スカイブルー） */}
-            <line
-              x1={pad}
-              y1={pad - 4}
-              x2={pad + boardSpan}
-              y2={pad - 4}
-              stroke="#f59e0b"
-              strokeWidth={4}
-              strokeLinecap="round"
-              opacity={0.9}
-            />
-            <line
-              x1={pad}
-              y1={pad + boardSpan + 4}
-              x2={pad + boardSpan}
-              y2={pad + boardSpan + 4}
-              stroke="#38bdf8"
-              strokeWidth={4}
-              strokeLinecap="round"
-              opacity={0.9}
-            />
+            {/* クラシックモード時：各参加者のゴール辺ライン */}
+            {!isCrownMode && activeSides.has(0) && (
+              <line
+                x1={pad}
+                y1={pad - 4}
+                x2={pad + boardSpan}
+                y2={pad - 4}
+                stroke={SIDE_STYLE[0].accent}
+                strokeWidth={4}
+                strokeLinecap="round"
+                opacity={0.9}
+              />
+            )}
+            {!isCrownMode && activeSides.has(1) && (
+              <line
+                x1={pad}
+                y1={pad + boardSpan + 4}
+                x2={pad + boardSpan}
+                y2={pad + boardSpan + 4}
+                stroke={SIDE_STYLE[1].accent}
+                strokeWidth={4}
+                strokeLinecap="round"
+                opacity={0.9}
+              />
+            )}
+            {!isCrownMode && activeSides.has(2) && (
+              <line
+                x1={pad + boardSpan + 4}
+                y1={pad}
+                x2={pad + boardSpan + 4}
+                y2={pad + boardSpan}
+                stroke={SIDE_STYLE[2].accent}
+                strokeWidth={4}
+                strokeLinecap="round"
+                opacity={0.9}
+              />
+            )}
+            {!isCrownMode && activeSides.has(3) && (
+              <line
+                x1={pad - 4}
+                y1={pad}
+                x2={pad - 4}
+                y2={pad + boardSpan}
+                stroke={SIDE_STYLE[3].accent}
+                strokeWidth={4}
+                strokeLinecap="round"
+                opacity={0.9}
+              />
+            )}
 
             {/* セル描画 */}
             {Array.from({ length: n }).map((_, r) =>
@@ -196,11 +291,14 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                   state.lastAction?.kind === 'move' &&
                   state.lastAction.to.row === r &&
                   state.lastAction.to.col === c;
-                const isGoalRow0 = r === 0;
-                const isGoalRow1 = r === n - 1;
+                const isCrownCell = isCrownMode && r === mid && c === mid;
+                const isGoalRow0 = !isCrownMode && activeSides.has(0) && r === 0;
+                const isGoalRow1 = !isCrownMode && activeSides.has(1) && r === n - 1;
 
                 const fill = isMoveTarget
                   ? '#1f4d2e'
+                  : isCrownCell
+                  ? '#4a3512'
                   : isGoalRow0
                   ? '#3e2d1e'
                   : isGoalRow1
@@ -209,9 +307,14 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
 
                 const stroke = isMoveTarget
                   ? '#86efac'
+                  : isCrownCell
+                  ? '#facc15'
                   : isLastMoveTo
                   ? 'rgba(254, 240, 138, 0.7)'
                   : 'rgba(255, 255, 255, 0.08)';
+
+                const cx = x + cellSize / 2;
+                const cy = y + cellSize / 2;
 
                 return (
                   <g
@@ -231,12 +334,21 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                       rx={5}
                       fill={fill}
                       stroke={stroke}
-                      strokeWidth={isMoveTarget ? 2 : 1}
+                      strokeWidth={isMoveTarget || isCrownCell ? 2 : 1}
                     />
+                    {isCrownCell && (
+                      <path
+                        d={`M ${cx - 8} ${cy + 5} L ${cx - 9} ${cy - 4} L ${cx - 4} ${cy} L ${cx} ${cy - 6} L ${cx + 4} ${cy} L ${cx + 9} ${cy - 4} L ${cx + 8} ${cy + 5} Z`}
+                        fill="#facc15"
+                        stroke="#713f12"
+                        strokeWidth={1}
+                        opacity={0.92}
+                      />
+                    )}
                     {isMoveTarget && (
                       <circle
-                        cx={x + cellSize / 2}
-                        cy={y + cellSize / 2}
+                        cx={cx}
+                        cy={cy}
                         r={cellSize * 0.22}
                         fill="#86efac"
                         opacity={0.92}
@@ -309,7 +421,8 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
             {state.players.map((p) => {
               const cx = cellX(p.pos.col) + cellSize / 2;
               const cy = cellY(p.pos.row) + cellSize / 2;
-              const isTurn = state.phase === 'playing' && current.id === p.id;
+              const isTurn = state.phase === 'playing' && current?.id === p.id;
+              const st = SIDE_STYLE[p.side];
               return (
                 <g key={`pawn-${p.id}`} style={{ pointerEvents: 'none' }}>
                   {isTurn && (
@@ -318,7 +431,7 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                       cy={cy}
                       r={cellSize * 0.42}
                       fill="none"
-                      stroke={p.side === 0 ? '#fde047' : '#7dd3fc'}
+                      stroke={st.ring}
                       strokeWidth={2}
                       opacity={0.9}
                     />
@@ -327,7 +440,7 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
                     cx={cx}
                     cy={cy}
                     r={cellSize * 0.34}
-                    fill={p.side === 0 ? 'url(#corridor-p0)' : 'url(#corridor-p1)'}
+                    fill={`url(#${st.gradId})`}
                     stroke="#ffffff"
                     strokeWidth={1.6}
                   />
@@ -408,7 +521,9 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
               : `${winner?.name ?? '相手'} の勝利…`}
           </h3>
           <p className="panel-desc">
-            {winner?.name ?? ''} が反対側のゴールへ到達しました（全{state.moveCount}手）
+            {isCrownMode
+              ? `${winner?.name ?? ''} が中央の王冠に到達しました（全${state.moveCount}手）`
+              : `${winner?.name ?? ''} が反対側のゴールへ到達しました（全${state.moveCount}手）`}
           </p>
         </div>
       )}
@@ -435,7 +550,7 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
             }}
           >
             {!isMyTurn
-              ? `${current.name} の思考中…`
+              ? `${current?.name ?? '相手'} の思考中…`
               : mode === 'move'
               ? '緑に光るマスをタップして駒を移動'
               : mode === 'h'
@@ -509,7 +624,7 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
               <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
                 <rect x="1" y="3" width="14" height="4" rx="2" fill="#f6c177" />
               </svg>
-              横壁 ({current.wallsLeft})
+              横壁 ({current?.wallsLeft ?? 0})
             </button>
 
             <button
@@ -541,7 +656,7 @@ export const CorridorBoard: React.FC<CorridorBoardProps> = ({
               <svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true">
                 <rect x="3" y="1" width="4" height="14" rx="2" fill="#f6c177" />
               </svg>
-              縦壁 ({current.wallsLeft})
+              縦壁 ({current?.wallsLeft ?? 0})
             </button>
           </div>
         </div>

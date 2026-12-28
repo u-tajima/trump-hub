@@ -12,13 +12,6 @@ import {
   sanitizeBackgammonState,
 } from './backgammon';
 import {
-  applyBarricadeAction,
-  type BarricadeInternalState,
-  computeBarricadeBotAction,
-  initBarricade,
-  sanitizeBarricadeState,
-} from './barricade';
-import {
   applyBattleshipAction,
   type BattleshipInternalState,
   computeBattleshipBotAction,
@@ -311,7 +304,6 @@ import {
 import type {
   AirHockeyRules,
   BackgammonRules,
-  BarricadeRules,
   BattleshipRules,
   BlackjackRules,
   CardShogiRules,
@@ -399,7 +391,6 @@ export type AnyInternalState =
   | HexPushInternalState
   | HasamiShogiInternalState
   | Connect4_3DInternalState
-  | BarricadeInternalState
   | CarromInternalState
   | AirHockeyInternalState
   | CoinSoccerInternalState
@@ -515,8 +506,6 @@ export function initGameEngine(
       return initYacht(players, rules as YachtRules);
     case 'liarsdice':
       return initLiarsDice(players, rules as LiarsDiceRules);
-    case 'barricade':
-      return initBarricade(players, rules as BarricadeRules);
   }
 }
 
@@ -593,8 +582,6 @@ export function applyGameAction(
       return applyHasamiShogiAction(state as HasamiShogiInternalState, playerId, action);
     case 'connect4_3d':
       return applyConnect4_3DAction(state as Connect4_3DInternalState, playerId, action);
-    case 'barricade':
-      return applyBarricadeAction(state as BarricadeInternalState, playerId, action);
     case 'carrom':
       return applyCarromAction(state as CarromInternalState, playerId, action);
     case 'airhockey':
@@ -690,8 +677,6 @@ export function sanitizeGameState(gameId: GameId, state: AnyInternalState, playe
       return sanitizeHasamiShogiState(state as HasamiShogiInternalState, playerId);
     case 'connect4_3d':
       return sanitizeConnect4_3DState(state as Connect4_3DInternalState, playerId);
-    case 'barricade':
-      return sanitizeBarricadeState(state as BarricadeInternalState, playerId);
     case 'carrom':
       return sanitizeCarromState(state as CarromInternalState, playerId);
     case 'airhockey':
@@ -1108,14 +1093,6 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const act = computeConnect4_3DBotAction(s);
       if (!act) return null;
       return applyConnect4_3DAction(s, current.id, act).state;
-    }
-    case 'barricade': {
-      const s = state as BarricadeInternalState;
-      const current = s.players[s.turnIndex];
-      if (!current?.isBot) return null;
-      const act = computeBarricadeBotAction(s);
-      if (!act) return null;
-      return applyBarricadeAction(s, current.id, act).state;
     }
   }
 }

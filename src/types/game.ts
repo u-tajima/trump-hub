@@ -34,7 +34,6 @@ export type GameId =
   | 'hexpush'
   | 'hasamishogi'
   | 'connect4_3d'
-  | 'barricade'
   | 'carrom'
   | 'airhockey'
   | 'coinsoccer'
@@ -277,7 +276,8 @@ export interface GobbletRules {
 
 export interface CorridorRules {
   boardSize: 7 | 9;          // 盤面サイズ（7x7クイック / 9x9標準）
-  wallsPerPlayer: 6 | 10;    // 1人あたりの持ち壁本数
+  wallsPerPlayer: 6 | 10;    // 2人対戦時の1人あたり持ち壁本数（3〜4人時は自動調整）
+  goalMode?: 'auto' | 'classic' | 'crown'; // auto: 2人は対辺/3〜4人は中央王冠レース
 }
 
 export interface TowerClimbRules {
@@ -298,10 +298,6 @@ export interface HasamiShogiRules {
 
 export interface Connect4_3DRules {
   gravityMode: boolean;      // ON: 下の層から積み上がる（スコアフォー式） / OFF: どの層にも自由配置
-}
-
-export interface BarricadeRules {
-  piecesPerPlayer: 3 | 5;    // 各自の持ち駒数（3個クイック / 5個公式標準）
 }
 
 export type GameRulesMap = {
@@ -338,7 +334,6 @@ export type GameRulesMap = {
   hexpush: HexPushRules;
   hasamishogi: HasamiShogiRules;
   connect4_3d: Connect4_3DRules;
-  barricade: BarricadeRules;
   carrom: CarromRules;
   airhockey: AirHockeyRules;
   coinsoccer: CoinSoccerRules;

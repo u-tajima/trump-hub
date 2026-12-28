@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { ArrowLeft, BookOpen, ClipboardList, Eye, EyeOff, RotateCcw, SlidersHorizontal, Users, X } from 'lucide-react';
 import type { AirHockeyClientState } from '../games/airhockey';
 import type { BackgammonClientState } from '../games/backgammon';
-import type { BarricadeClientState } from '../games/barricade';
 import type { BattleshipClientState } from '../games/battleship';
 import type { BlackjackClientState } from '../games/blackjack';
 import type { CardShogiClientState } from '../games/cardShogi';
@@ -53,7 +52,6 @@ import { GameRuleGuide } from './GameRuleGuide';
 import { RuleConfigurator } from './RuleConfigurator';
 import { AirHockeyBoard } from './boards/AirHockeyBoard';
 import { BackgammonBoard } from './boards/BackgammonBoard';
-import { BarricadeBoard } from './boards/BarricadeBoard';
 import { BattleshipBoard } from './boards/BattleshipBoard';
 import { BlackjackBoard } from './boards/BlackjackBoard';
 import { CardShogiBoard } from './boards/CardShogiBoard';
@@ -511,13 +509,6 @@ export const GameBoard: React.FC<GameBoardProps> = ({
             {gameId === 'connect4_3d' && (
               <Connect4_3DBoard
                 state={gameState as Connect4_3DClientState}
-                onAction={onAction}
-                isLocalPassAndPlay={isLocalPassAndPlay}
-              />
-            )}
-            {gameId === 'barricade' && (
-              <BarricadeBoard
-                state={gameState as BarricadeClientState}
                 onAction={onAction}
                 isLocalPassAndPlay={isLocalPassAndPlay}
               />

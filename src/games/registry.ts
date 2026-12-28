@@ -1461,20 +1461,32 @@ export const GAME_REGISTRY: { [K in GameId]: GameMeta<K> } = {
   corridor: {
     id: 'corridor',
     category: 'board',
-    name: '壁おき迷路レース',
-    subtitle: '進むか壁で塞ぐか！対岸を目指す迷路対決',
+    name: '壁おき迷路レース（バリケード）',
+    subtitle: '2人対辺レース＆4人王冠レース対応の壁おき迷路対決',
     icon: 'grid',
     minPlayers: 2,
-    maxPlayers: 2,
+    maxPlayers: 4,
     isPerfectInfo: true,
     localPlayMode: 'direct',
     description:
-      '自分の駒を対岸ゴールへ進めるか、壁を置いて相手の進路を遠回りさせるか！完全封鎖禁止の本格迷路バトル。',
+      '自分の駒を進めるか、2マス分の壁（バリケード）で相手を遠回りさせるか！2人用の対辺ゴール勝負に加え、4人用の「王冠レース（中央の王冠マス先取）」にも対応した完全封鎖禁止の迷路バトル。',
     defaultRules: {
       boardSize: 9,
       wallsPerPlayer: 10,
+      goalMode: 'auto',
     },
     ruleFields: [
+      {
+        key: 'goalMode',
+        label: '勝利モード',
+        description: '自動は2人＝対辺ゴール、3〜4人＝中央王冠レース（barricade.gg式）',
+        type: 'select',
+        options: [
+          { value: 'auto', label: '自動（2人:対辺 / 3〜4人:王冠）' },
+          { value: 'classic', label: 'クラシック（対辺到達）' },
+          { value: 'crown', label: '王冠レース（中央マス先取）' },
+        ],
+      },
       {
         key: 'boardSize',
         label: '盤面サイズ',
@@ -1487,8 +1499,8 @@ export const GAME_REGISTRY: { [K in GameId]: GameMeta<K> } = {
       },
       {
         key: 'wallsPerPlayer',
-        label: '持ち壁の本数',
-        description: '各プレイヤーが置ける壁の総数',
+        label: '持ち壁の本数（2人時基準）',
+        description: '2人時は設定値そのまま、4人時は半分の各5本（または3本）に自動調整',
         type: 'select',
         options: [
           { value: 6, label: '6本（クイック）' },
@@ -1622,34 +1634,6 @@ export const GAME_REGISTRY: { [K in GameId]: GameMeta<K> } = {
         label: '重力落下モード（下から積む）',
         description: 'ONにすると各柱の1段目から順に積み上がる。OFFで全64マスどこでも自由配置',
         type: 'boolean',
-      },
-    ],
-  },
-  barricade: {
-    id: 'barricade',
-    category: 'board',
-    name: 'バリケード',
-    subtitle: '白い障害物で進路を塞ぎ合う迷路レース！',
-    icon: 'shield',
-    minPlayers: 2,
-    maxPlayers: 4,
-    isPerfectInfo: true,
-    localPlayMode: 'direct',
-    description:
-      '3Dサイコロを振って頂上ゴールを目指す2〜4人ボードゲーム！白いバリケードにぴったり止まると、好きなマスへ移動してライバルの進路を妨害できます。',
-    defaultRules: {
-      piecesPerPlayer: 5,
-    },
-    ruleFields: [
-      {
-        key: 'piecesPerPlayer',
-        label: '各自の持ち駒数',
-        description: '3個はサクッと短時間、5個は公式標準ルール',
-        type: 'select',
-        options: [
-          { value: 3, label: '3個（クイック）' },
-          { value: 5, label: '5個（公式標準）' },
-        ],
       },
     ],
   },

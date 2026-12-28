@@ -122,7 +122,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     hexpush: { ...GAME_REGISTRY.hexpush.defaultRules },
     hasamishogi: { ...GAME_REGISTRY.hasamishogi.defaultRules },
     connect4_3d: { ...GAME_REGISTRY.connect4_3d.defaultRules },
-    barricade: { ...GAME_REGISTRY.barricade.defaultRules },
     carrom: { ...GAME_REGISTRY.carrom.defaultRules },
     airhockey: { ...GAME_REGISTRY.airhockey.defaultRules },
     coinsoccer: { ...GAME_REGISTRY.coinsoccer.defaultRules },
