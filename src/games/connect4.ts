@@ -1,4 +1,5 @@
-import type { Connect4Rules, PlayerInfo } from '../types/game';
+import type { Connect4Rules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type Connect4Cell = 0 | 1 | 2;
 
@@ -260,6 +261,24 @@ function evaluateConnect4Board(board: Connect4Cell[][], botDisc: 1 | 2): number 
   return score;
 }
 
+interface Connect4SearchCtx {
+  deadline: number;
+  aborted: boolean;
+  nodes: number;
+  tt?: Map<string, { depth: number; value: number; flag: 'exact' | 'lower' | 'upper' }>;
+}
+
+function encodeConnect4Board(board: Connect4Cell[][], currentDisc: 1 | 2): string {
+  let s = String(currentDisc);
+  for (let r = 0; r < board.length; r++) {
+    const row = board[r];
+    for (let c = 0; c < row.length; c++) {
+      s += row[c];
+    }
+  }
+  return s;
+}
+
 function connect4Minimax(
   board: Connect4Cell[][],
   depth: number,
@@ -267,8 +286,29 @@ function connect4Minimax(
   beta: number,
   currentDisc: 1 | 2,
   botDisc: 1 | 2,
-  orderedCols: number[]
+  orderedCols: number[],
+  ctx: Connect4SearchCtx
 ): number {
+  ctx.nodes++;
+  if ((ctx.nodes & 511) === 0 && Date.now() >= ctx.deadline) {
+    ctx.aborted = true;
+    return 0;
+  }
+
+  const origAlpha = alpha;
+  const origBeta = beta;
+  let ttKey: string | null = null;
+  if (ctx.tt && depth >= 2) {
+    ttKey = encodeConnect4Board(board, currentDisc);
+    const entry = ctx.tt.get(ttKey);
+    if (entry && entry.depth >= depth) {
+      if (entry.flag === 'exact') return entry.value;
+      if (entry.flag === 'lower' && entry.value > alpha) alpha = entry.value;
+      else if (entry.flag === 'upper' && entry.value < beta) beta = entry.value;
+      if (alpha >= beta) return entry.value;
+    }
+  }
+
   const oppDisc: 1 | 2 = currentDisc === 1 ? 2 : 1;
 
   // 有効な列の収集と即勝ちチェック
@@ -290,34 +330,44 @@ function connect4Minimax(
   if (depth <= 0) return evaluateConnect4Board(board, botDisc);
 
   const isMaximizing = currentDisc === botDisc;
+  let best = isMaximizing ? -Infinity : Infinity;
   if (isMaximizing) {
-    let best = -Infinity;
     for (const c of validCols) {
       const r = findDropRow(board, c);
       board[r][c] = currentDisc;
-      const val = connect4Minimax(board, depth - 1, alpha, beta, oppDisc, botDisc, orderedCols);
+      const val = connect4Minimax(board, depth - 1, alpha, beta, oppDisc, botDisc, orderedCols, ctx);
       board[r][c] = 0;
+      if (ctx.aborted) return 0;
       if (val > best) best = val;
       if (best > alpha) alpha = best;
       if (beta <= alpha) break;
     }
-    return best;
   } else {
-    let best = Infinity;
     for (const c of validCols) {
       const r = findDropRow(board, c);
       board[r][c] = currentDisc;
-      const val = connect4Minimax(board, depth - 1, alpha, beta, oppDisc, botDisc, orderedCols);
+      const val = connect4Minimax(board, depth - 1, alpha, beta, oppDisc, botDisc, orderedCols, ctx);
       board[r][c] = 0;
+      if (ctx.aborted) return 0;
       if (val < best) best = val;
       if (best < beta) beta = best;
       if (beta <= alpha) break;
     }
-    return best;
   }
+
+  if (ctx.tt && ttKey && !ctx.aborted && ctx.tt.size < 40000) {
+    let flag: 'exact' | 'lower' | 'upper' = 'exact';
+    if (best <= origAlpha) flag = 'upper';
+    else if (best >= origBeta) flag = 'lower';
+    ctx.tt.set(ttKey, { depth, value: best, flag });
+  }
+  return best;
 }
 
-export function computeConnect4BotAction(state: Connect4InternalState): { type: string; payload?: unknown } | null {
+export function computeConnect4BotAction(
+  state: Connect4InternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
   const bot = state.players[state.turnIndex];
   const oppDisc: 1 | 2 = bot.disc === 1 ? 2 : 1;
   const cols = state.rules.cols;
@@ -351,22 +401,73 @@ export function computeConnect4BotAction(state: Connect4InternalState): { type: 
     if (oppWin) return { type: 'drop', payload: { col: c } };
   }
 
-  // 3. 7手先までのAlpha-Beta探索（フォーク作成・相手の二重脅威阻止・自殺手回避）
-  const searchDepth = 7;
-  let bestCol = validCols[0];
-  let bestScore = -Infinity;
-  let alpha = -Infinity;
+  if (difficulty === 'normal') {
+    const ctx: Connect4SearchCtx = { deadline: Date.now() + 40, aborted: false, nodes: 0 };
+    const scored = validCols.map((c) => {
+      const r = findDropRow(sim, c);
+      sim[r][c] = bot.disc;
+      const score = connect4Minimax(sim, 2, -Infinity, Infinity, oppDisc, bot.disc, orderedCols, ctx);
+      sim[r][c] = 0;
+      return { move: c, score };
+    });
+    const bestCol = pickScoredMove(scored, 'normal', { normalNoise: 38, normalTopK: 3 }) ?? validCols[0];
+    return { type: 'drop', payload: { col: bestCol } };
+  }
 
-  for (const c of validCols) {
-    const r = findDropRow(sim, c);
-    sim[r][c] = bot.disc;
-    const score = connect4Minimax(sim, searchDepth - 1, alpha, Infinity, oppDisc, bot.disc, orderedCols);
-    sim[r][c] = 0;
-    if (score > bestScore) {
-      bestScore = score;
-      bestCol = c;
+  if (difficulty === 'strong') {
+    const ctx: Connect4SearchCtx = { deadline: Date.now() + 65, aborted: false, nodes: 0 };
+    let bestCol = validCols[0];
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
+    for (const c of validCols) {
+      const r = findDropRow(sim, c);
+      sim[r][c] = bot.disc;
+      const score = connect4Minimax(sim, 5, alpha, Infinity, oppDisc, bot.disc, orderedCols, ctx);
+      sim[r][c] = 0;
+      if (ctx.aborted) break;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCol = c;
+      }
+      if (score > alpha) alpha = score;
     }
-    if (score > alpha) alpha = score;
+    return { type: 'drop', payload: { col: bestCol } };
+  }
+
+  // strongest: 反復深化（depth 7 -> 10, 時間予算 90ms）+ トランスポジションテーブル
+  const deadline = Date.now() + 90;
+  const tt = new Map<string, { depth: number; value: number; flag: 'exact' | 'lower' | 'upper' }>();
+  let bestCol = validCols[0];
+  let searchCols = [...validCols];
+
+  for (let depth = 7; depth <= 10; depth++) {
+    const ctx: Connect4SearchCtx = { deadline, aborted: false, nodes: 0, tt };
+    let iterBestCol = searchCols[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    const scored: { col: number; score: number }[] = [];
+
+    for (const c of searchCols) {
+      const r = findDropRow(sim, c);
+      sim[r][c] = bot.disc;
+      const score = connect4Minimax(sim, depth - 1, alpha, Infinity, oppDisc, bot.disc, orderedCols, ctx);
+      sim[r][c] = 0;
+      if (ctx.aborted) break;
+      scored.push({ col: c, score });
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBestCol = c;
+      }
+      if (score > alpha) alpha = score;
+    }
+
+    if (!ctx.aborted) {
+      bestCol = iterBestCol;
+      searchCols = scored.sort((a, b) => b.score - a.score).map((x) => x.col);
+      if (iterBestScore >= 90000) break;
+    } else {
+      break;
+    }
   }
 
   return { type: 'drop', payload: { col: bestCol } };

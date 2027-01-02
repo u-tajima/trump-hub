@@ -1,4 +1,5 @@
-import type { GobbletRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, GobbletRules, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type GobbletSize = 1 | 2 | 3;
 
@@ -436,13 +437,61 @@ export function sanitizeGobbletState(
   };
 }
 
+function hasWinningLine(board: GobbletPiece[][][], owner: 0 | 1): boolean {
+  for (let i = 0; i < WIN_LINES.length; i++) {
+    const line = WIN_LINES[i];
+    const t0 = getTop(board, line[0].row, line[0].col);
+    if (!t0 || t0.owner !== owner) continue;
+    const t1 = getTop(board, line[1].row, line[1].col);
+    if (!t1 || t1.owner !== owner) continue;
+    const t2 = getTop(board, line[2].row, line[2].col);
+    if (!t2 || t2.owner !== owner) continue;
+    return true;
+  }
+  return false;
+}
+
+function makeGobbletMove(
+  board: GobbletPiece[][][],
+  reserves: [GobbletReserves, GobbletReserves],
+  side: 0 | 1,
+  act: GobbletMoveAction
+): void {
+  if (act.type === 'place') {
+    reserves[side][act.payload.size] -= 1;
+    board[act.payload.toRow][act.payload.toCol].push({ owner: side, size: act.payload.size });
+  } else {
+    const popped = board[act.payload.fromRow][act.payload.fromCol].pop()!;
+    board[act.payload.toRow][act.payload.toCol].push(popped);
+  }
+}
+
+function unmakeGobbletMove(
+  board: GobbletPiece[][][],
+  reserves: [GobbletReserves, GobbletReserves],
+  side: 0 | 1,
+  act: GobbletMoveAction
+): void {
+  if (act.type === 'place') {
+    board[act.payload.toRow][act.payload.toCol].pop();
+    reserves[side][act.payload.size] += 1;
+  } else {
+    const popped = board[act.payload.toRow][act.payload.toCol].pop()!;
+    board[act.payload.fromRow][act.payload.fromCol].push(popped);
+  }
+}
+
 function evaluateGobbletBoard(
   board: GobbletPiece[][][],
   reserves: [GobbletReserves, GobbletReserves],
-  botSide: 0 | 1
+  botSide: 0 | 1,
+  withFork = false,
+  withHidden = false
 ): number {
   const oppSide: 0 | 1 = botSide === 0 ? 1 : 0;
   let score = 0;
+  let myThreats = 0;
+  let oppThreats = 0;
 
   // 各ラインの評価
   for (const line of WIN_LINES) {
@@ -461,49 +510,137 @@ function evaluateGobbletBoard(
         oppSizeSum += top.size;
       }
     }
-    if (myCount === 2 && oppCount === 0) score += 28 + mySizeSum * 3;
-    else if (myCount === 1 && oppCount === 0) score += 6 + mySizeSum;
-    if (oppCount === 2 && myCount === 0) score -= 34 + oppSizeSum * 3;
-    else if (oppCount === 1 && myCount === 0) score -= 5 + oppSizeSum;
+    if (myCount === 2 && oppCount === 0) {
+      score += 28 + mySizeSum * 3;
+      myThreats++;
+    } else if (myCount === 1 && oppCount === 0) {
+      score += 6 + mySizeSum;
+    }
+    if (oppCount === 2 && myCount === 0) {
+      score -= 34 + oppSizeSum * 3;
+      oppThreats++;
+    } else if (oppCount === 1 && myCount === 0) {
+      score -= 5 + oppSizeSum;
+    }
+  }
+
+  // フォーク（同時リーチ）評価
+  if (withFork) {
+    if (myThreats >= 2) score += 45 * (myThreats - 1);
+    if (oppThreats >= 2) score -= 55 * (oppThreats - 1);
   }
 
   // 中央・角・サイズ優位
   for (let r = 0; r < BOARD_SIZE; r++) {
     for (let c = 0; c < BOARD_SIZE; c++) {
-      const top = getTop(board, r, c);
-      if (!top) continue;
+      const stack = board[r][c];
+      if (stack.length === 0) continue;
+      const top = stack[stack.length - 1];
       const posWeight = r === 1 && c === 1 ? 14 : (r === 0 || r === 2) && (c === 0 || c === 2) ? 7 : 3;
       const val = posWeight + top.size * 5;
       score += top.owner === botSide ? val : -val;
+
+      // 隠れ駒（下の駒）のピン・露出脅威評価
+      if (withHidden && stack.length >= 2) {
+        const under = stack[stack.length - 2];
+        if (top.owner !== under.owner) {
+          let completes3 = 0;
+          let completes2 = 0;
+          for (const line of WIN_LINES) {
+            if (!line.some((pt) => pt.row === r && pt.col === c)) continue;
+            let sameCnt = 0;
+            let emptyCnt = 0;
+            for (const pt of line) {
+              if (pt.row === r && pt.col === c) continue;
+              const otherTop = getTop(board, pt.row, pt.col);
+              if (!otherTop) emptyCnt++;
+              else if (otherTop.owner === under.owner) sameCnt++;
+            }
+            if (sameCnt === 2) completes3++;
+            else if (sameCnt === 1 && emptyCnt === 1) completes2++;
+          }
+          if (top.owner === botSide) {
+            // 自駒が相手駒を押さえている（動かしにくいピンリスク）
+            score -= completes3 * 22 + completes2 * 6;
+            if (completes3 > 0 && top.size < 3 && reserves[oppSide][3] > 0) {
+              score -= 10;
+            }
+          } else {
+            // 相手駒が自駒を押さえている（相手へのピン圧力）
+            score += completes3 * 22 + completes2 * 6;
+          }
+        }
+      }
     }
   }
 
   // 控えの大駒温存ボーナス（防御力）
   score += reserves[botSide][3] * 6 + reserves[botSide][2] * 2;
-  score -= reserves[oppSide][3] * 5;
+  score -= reserves[oppSide][3] * 5 + reserves[oppSide][2] * 1.5;
 
   return score;
 }
 
-function canSideWinInOne(state: GobbletInternalState, side: 0 | 1): boolean {
-  const actions = getLegalActionsFor(
-    state.board,
-    state.reserves,
-    side,
-    state.rules.allowBoardMove
-  );
-  const playerId = state.players[side].id;
+function orderGobbletActions(
+  board: GobbletPiece[][][],
+  side: 0 | 1,
+  actions: GobbletMoveAction[]
+): GobbletMoveAction[] {
+  const oppSide: 0 | 1 = side === 0 ? 1 : 0;
+  return [...actions].sort((a, b) => {
+    const scoreOf = (act: GobbletMoveAction): number => {
+      let s = 0;
+      const toTop = getTop(board, act.payload.toRow, act.payload.toCol);
+      const size =
+        act.type === 'place'
+          ? act.payload.size
+          : getTop(board, act.payload.fromRow, act.payload.fromCol)?.size ?? 1;
+
+      if (toTop) {
+        s += toTop.owner === oppSide ? 45 + toTop.size * 12 : -12;
+      }
+      if (act.payload.toRow === 1 && act.payload.toCol === 1) s += 22;
+      else if (
+        (act.payload.toRow === 0 || act.payload.toRow === 2) &&
+        (act.payload.toCol === 0 || act.payload.toCol === 2)
+      ) {
+        s += 10;
+      }
+      s += size * 7;
+
+      if (act.type === 'move') {
+        const fromStack = board[act.payload.fromRow][act.payload.fromCol];
+        if (fromStack.length >= 2 && fromStack[fromStack.length - 2].owner === oppSide) {
+          s -= 14;
+        }
+      }
+      return s;
+    };
+    return scoreOf(b) - scoreOf(a);
+  });
+}
+
+function canSideWinInOneFast(
+  board: GobbletPiece[][][],
+  reserves: [GobbletReserves, GobbletReserves],
+  side: 0 | 1,
+  allowBoardMove: boolean
+): boolean {
+  const oppSide: 0 | 1 = side === 0 ? 1 : 0;
+  const actions = getLegalActionsFor(board, reserves, side, allowBoardMove);
   for (const act of actions) {
-    const res = applyGobbletAction({ ...state, turnIndex: side }, playerId, act);
-    if (!res.error && res.state.phase === 'finished' && res.state.winnerId === playerId) {
-      return true;
-    }
+    makeGobbletMove(board, reserves, side, act);
+    const oppWins = hasWinningLine(board, oppSide);
+    const sideWins = !oppWins && hasWinningLine(board, side);
+    unmakeGobbletMove(board, reserves, side, act);
+    if (sideWins) return true;
   }
   return false;
 }
 
 export function computeGobbletBotAction(
-  state: GobbletInternalState
+  state: GobbletInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
@@ -511,60 +648,208 @@ export function computeGobbletBotAction(
 
   const botSide = bot.side;
   const oppSide: 0 | 1 = botSide === 0 ? 1 : 0;
-  const legal = getLegalActionsFor(
-    state.board,
-    state.reserves,
-    botSide,
-    state.rules.allowBoardMove
-  );
+  const allowBoardMove = state.rules.allowBoardMove;
+  const workBoard = cloneBoard(state.board);
+  const workReserves = cloneReserves(state.reserves);
+
+  const legal = getLegalActionsFor(workBoard, workReserves, botSide, allowBoardMove);
   if (legal.length === 0) return null;
 
-  let bestScore = -Infinity;
-  let bestActions: GobbletMoveAction[] = [];
-
+  // 1. 全難易度共通: 即勝利チェック & 自滅手分類
+  const safeLegal: GobbletMoveAction[] = [];
   for (const act of legal) {
-    const res = applyGobbletAction(state, bot.id, act);
-    if (res.error) continue;
-    const next = res.state;
+    makeGobbletMove(workBoard, workReserves, botSide, act);
+    const oppWins = hasWinningLine(workBoard, oppSide);
+    const botWins = !oppWins && hasWinningLine(workBoard, botSide);
+    unmakeGobbletMove(workBoard, workReserves, botSide, act);
 
-    // 1. 即勝利
-    if (next.phase === 'finished' && next.winnerId === bot.id) {
+    if (botWins) {
       return act;
     }
-
-    // 2. 自滅手（相手即勝利）は最悪スコア
-    if (next.phase === 'finished' && next.winnerId !== bot.id && next.winnerId !== null) {
-      const score = -100000;
-      if (score > bestScore) {
-        bestScore = score;
-        bestActions = [act];
-      } else if (score === bestScore) {
-        bestActions.push(act);
-      }
-      continue;
-    }
-
-    // 3. 次の相手手番で相手が即勝利できるかどうかを評価
-    const oppThreat = next.phase === 'playing' && canSideWinInOne(next, oppSide);
-    let score = evaluateGobbletBoard(next.board, next.reserves, botSide);
-    if (oppThreat) {
-      score -= 10000;
-    }
-
-    // 相手駒への被せに少しボーナス
-    const targetTop = getTop(state.board, act.payload.toRow, act.payload.toCol);
-    if (targetTop && targetTop.owner === oppSide) {
-      score += 8;
-    }
-
-    // 微小なランダム性で同点手を分散
-    score += Math.random() * 1.5;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestActions = [act];
+    if (!oppWins) {
+      safeLegal.push(act);
     }
   }
 
-  return bestActions[0] ?? legal[0];
+  // すべての手が自滅手しかない場合
+  if (safeLegal.length === 0) {
+    return legal[0];
+  }
+
+  // 2. normal: 即勝ち＆自滅回避、canSideWinInOne は50%でスキップ + pickScoredMove ノイズ
+  if (difficulty === 'normal') {
+    const checkThreat = Math.random() < 0.5;
+    const scored: { move: GobbletMoveAction; score: number }[] = [];
+
+    for (const act of safeLegal) {
+      makeGobbletMove(workBoard, workReserves, botSide, act);
+      let score = evaluateGobbletBoard(workBoard, workReserves, botSide, false, false);
+
+      if (checkThreat && canSideWinInOneFast(workBoard, workReserves, oppSide, allowBoardMove)) {
+        score -= 10000;
+      }
+
+      unmakeGobbletMove(workBoard, workReserves, botSide, act);
+
+      const targetTop = getTop(state.board, act.payload.toRow, act.payload.toCol);
+      if (targetTop && targetTop.owner === oppSide) {
+        score += 8;
+      }
+      scored.push({ move: act, score });
+    }
+
+    const picked = pickScoredMove(scored, 'normal') ?? safeLegal[0];
+    return picked;
+  }
+
+  // 3. strong: 2-ply ミニマックス（自手＋相手最善応手）＋フォークボーナス
+  if (difficulty === 'strong') {
+    const ordered = orderGobbletActions(workBoard, botSide, safeLegal);
+    const scored: { move: GobbletMoveAction; score: number }[] = [];
+
+    for (const act of ordered) {
+      makeGobbletMove(workBoard, workReserves, botSide, act);
+      const oppActions = getLegalActionsFor(workBoard, workReserves, oppSide, allowBoardMove);
+
+      let worstForBot = Infinity;
+      if (oppActions.length === 0) {
+        worstForBot = 0; // 引き分け
+      } else {
+        for (const oa of oppActions) {
+          makeGobbletMove(workBoard, workReserves, oppSide, oa);
+          let val: number;
+          if (hasWinningLine(workBoard, botSide)) {
+            val = 50000;
+          } else if (hasWinningLine(workBoard, oppSide)) {
+            val = -50000;
+          } else {
+            val = evaluateGobbletBoard(workBoard, workReserves, botSide, true, false);
+          }
+          unmakeGobbletMove(workBoard, workReserves, oppSide, oa);
+          if (val < worstForBot) worstForBot = val;
+          if (worstForBot <= -50000) break;
+        }
+      }
+
+      unmakeGobbletMove(workBoard, workReserves, botSide, act);
+      scored.push({ move: act, score: worstForBot });
+    }
+
+    const picked =
+      pickScoredMove(scored, 'strong', {
+        strongNoise: 3,
+        strongTopK: 2,
+      }) ?? ordered[0];
+    return picked;
+  }
+
+  // 4. strongest: 高速in-place 深さ4アルファベータ（~90ms予算）＋手並び替え＋隠れ駒脅威評価
+  const deadline = performance.now() + 90;
+  let aborted = false;
+  let nodes = 0;
+
+  const alphaBeta = (
+    depth: number,
+    alpha: number,
+    beta: number,
+    turnSide: 0 | 1
+  ): number => {
+    nodes++;
+    if ((nodes & 127) === 0 && performance.now() >= deadline) {
+      aborted = true;
+      return 0;
+    }
+
+    if (depth <= 0) {
+      return evaluateGobbletBoard(workBoard, workReserves, botSide, true, true);
+    }
+
+    const actions = getLegalActionsFor(workBoard, workReserves, turnSide, allowBoardMove);
+    if (actions.length === 0) return 0; // 合法手なし引き分け
+
+    const ordered = depth >= 2 ? orderGobbletActions(workBoard, turnSide, actions) : actions;
+    const otherSide: 0 | 1 = turnSide === 0 ? 1 : 0;
+    const maximizing = turnSide === botSide;
+
+    if (maximizing) {
+      let best = -Infinity;
+      for (const act of ordered) {
+        makeGobbletMove(workBoard, workReserves, turnSide, act);
+        let val: number;
+        if (hasWinningLine(workBoard, otherSide)) {
+          val = -50000 - depth * 100;
+        } else if (hasWinningLine(workBoard, turnSide)) {
+          val = 50000 + depth * 100;
+        } else {
+          val = alphaBeta(depth - 1, alpha, beta, otherSide);
+        }
+        unmakeGobbletMove(workBoard, workReserves, turnSide, act);
+
+        if (aborted) return 0;
+        if (val > best) best = val;
+        if (best > alpha) alpha = best;
+        if (beta <= alpha) break;
+      }
+      return best;
+    } else {
+      let best = Infinity;
+      for (const act of ordered) {
+        makeGobbletMove(workBoard, workReserves, turnSide, act);
+        let val: number;
+        if (hasWinningLine(workBoard, otherSide)) {
+          val = 50000 + depth * 100;
+        } else if (hasWinningLine(workBoard, turnSide)) {
+          val = -50000 - depth * 100;
+        } else {
+          val = alphaBeta(depth - 1, alpha, beta, otherSide);
+        }
+        unmakeGobbletMove(workBoard, workReserves, turnSide, act);
+
+        if (aborted) return 0;
+        if (val < best) best = val;
+        if (best < beta) beta = best;
+        if (beta <= alpha) break;
+      }
+      return best;
+    }
+  };
+
+  const rootOrdered = orderGobbletActions(workBoard, botSide, safeLegal);
+  let bestAction = rootOrdered[0];
+
+  // 反復深化: depth 2 -> 3 -> 4（root + 1, 2, 3 ply）
+  for (let subDepth = 1; subDepth <= 3; subDepth++) {
+    aborted = false;
+    const pvIdx = rootOrdered.indexOf(bestAction);
+    if (pvIdx > 0) {
+      rootOrdered.splice(pvIdx, 1);
+      rootOrdered.unshift(bestAction);
+    }
+
+    let iterBest = rootOrdered[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+
+    for (const act of rootOrdered) {
+      makeGobbletMove(workBoard, workReserves, botSide, act);
+      const val = alphaBeta(subDepth, alpha, Infinity, oppSide);
+      unmakeGobbletMove(workBoard, workReserves, botSide, act);
+
+      if (aborted) break;
+      if (val > iterBestScore) {
+        iterBestScore = val;
+        iterBest = act;
+      }
+      if (val > alpha) alpha = val;
+    }
+
+    if (!aborted) {
+      bestAction = iterBest;
+      if (iterBestScore >= 40000) break;
+    } else {
+      break;
+    }
+  }
+
+  return bestAction;
 }

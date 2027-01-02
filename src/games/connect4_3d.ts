@@ -1,4 +1,5 @@
-import type { Connect4_3DRules, PlayerInfo } from '../types/game';
+import type { Connect4_3DRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type Connect4_3DCell = 0 | 1 | 2; // 0: empty, 1: P0 (red), 2: P1 (cyan/yellow)
 
@@ -365,14 +366,121 @@ function evaluate3DBoard(
   return { score, myThreats, oppThreats };
 }
 
+function score3DMoveQuick(
+  board: Connect4_3DCell[][][],
+  m: Connect4_3DCoord,
+  mover: 1 | 2,
+  botDisc: 1 | 2,
+  oppDisc: 1 | 2,
+  gravityMode: boolean
+): number {
+  board[m.z][m.row][m.col] = mover;
+  const { score } = evaluate3DBoard(board, botDisc, oppDisc);
+  let val = mover === botDisc ? score : -score;
+  if (gravityMode && m.z + 1 < C4_3D_SIZE) {
+    const nextMover: 1 | 2 = mover === 1 ? 2 : 1;
+    board[m.z + 1][m.row][m.col] = nextMover;
+    if (findConnect4_3DWinningLine(board, nextMover) !== null) {
+      val -= 5000;
+    }
+    board[m.z + 1][m.row][m.col] = 0;
+  }
+  board[m.z][m.row][m.col] = 0;
+  if (isCenterCell(m)) val += 22;
+  else if (isCornerCell(m)) val += 12;
+  return val;
+}
+
+interface C43DSearchCtx {
+  deadline: number;
+  aborted: boolean;
+  nodes: number;
+  branchLimit: number;
+}
+
+function connect4_3DMinimax(
+  board: Connect4_3DCell[][][],
+  depth: number,
+  alpha: number,
+  beta: number,
+  currentDisc: 1 | 2,
+  botDisc: 1 | 2,
+  gravityMode: boolean,
+  ctx: C43DSearchCtx
+): number {
+  ctx.nodes++;
+  if ((ctx.nodes & 127) === 0 && Date.now() >= ctx.deadline) {
+    ctx.aborted = true;
+    return 0;
+  }
+
+  const oppDisc: 1 | 2 = currentDisc === 1 ? 2 : 1;
+  const moves = getValidMoves(board, gravityMode);
+  if (moves.length === 0) return 0;
+
+  // 即勝ちチェック
+  for (const m of moves) {
+    board[m.z][m.row][m.col] = currentDisc;
+    const win = findConnect4_3DWinningLine(board, currentDisc) !== null;
+    board[m.z][m.row][m.col] = 0;
+    if (win) {
+      return currentDisc === botDisc ? 100000 + depth * 1000 : -(100000 + depth * 1000);
+    }
+  }
+
+  if (depth <= 0) {
+    return evaluate3DBoard(board, botDisc, botDisc === 1 ? 2 : 1).score;
+  }
+
+  // 候補の並び替え・枝刈り
+  let ordered = moves;
+  if (moves.length > ctx.branchLimit || depth >= 2) {
+    const scored = moves.map((m) => ({
+      m,
+      s: score3DMoveQuick(board, m, currentDisc, botDisc, botDisc === 1 ? 2 : 1, gravityMode),
+    }));
+    scored.sort((a, b) => b.s - a.s);
+    ordered = scored.slice(0, ctx.branchLimit).map((x) => x.m);
+  }
+
+  const isMax = currentDisc === botDisc;
+  if (isMax) {
+    let best = -Infinity;
+    for (const m of ordered) {
+      board[m.z][m.row][m.col] = currentDisc;
+      const val = connect4_3DMinimax(board, depth - 1, alpha, beta, oppDisc, botDisc, gravityMode, ctx);
+      board[m.z][m.row][m.col] = 0;
+      if (ctx.aborted) return 0;
+      if (val > best) best = val;
+      if (best > alpha) alpha = best;
+      if (beta <= alpha) break;
+    }
+    return best;
+  } else {
+    let best = Infinity;
+    for (const m of ordered) {
+      board[m.z][m.row][m.col] = currentDisc;
+      const val = connect4_3DMinimax(board, depth - 1, alpha, beta, oppDisc, botDisc, gravityMode, ctx);
+      board[m.z][m.row][m.col] = 0;
+      if (ctx.aborted) return 0;
+      if (val < best) best = val;
+      if (best < beta) beta = best;
+      if (beta <= alpha) break;
+    }
+    return best;
+  }
+}
+
 export function computeConnect4_3DBotAction(
-  state: Connect4_3DInternalState
+  state: Connect4_3DInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
   const oppDisc: 1 | 2 = bot.disc === 1 ? 2 : 1;
   const validMoves = getValidMoves(state.board, state.rules.gravityMode);
   if (validMoves.length === 0) return null;
+  if (validMoves.length === 1) return { type: 'place', payload: validMoves[0] };
 
   const sim = state.board.map((layer) => layer.map((r) => [...r]));
 
@@ -392,40 +500,91 @@ export function computeConnect4_3DBotAction(
     if (oppWin) return { type: 'place', payload: m };
   }
 
-  // 3. フォーク・ライン評価・中央8マス優先・重力アシスト回避
-  let bestMove = validMoves[0];
-  let bestScore = -Infinity;
+  const quickScored = validMoves
+    .map((m) => ({
+      move: m,
+      score: score3DMoveQuick(sim, m, bot.disc, bot.disc, oppDisc, state.rules.gravityMode),
+    }))
+    .sort((a, b) => b.score - a.score);
 
-  for (const m of validMoves) {
-    sim[m.z][m.row][m.col] = bot.disc;
-    const { score: baseScore } = evaluate3DBoard(sim, bot.disc, oppDisc);
-    let score = baseScore;
+  if (difficulty === 'normal') {
+    const picked =
+      pickScoredMove(quickScored, 'normal', { normalNoise: 40, normalTopK: 4 }) ?? quickScored[0].move;
+    return { type: 'place', payload: picked };
+  }
 
-    // 重力モードON時: 自分の直上のマス (z+1) に相手が置いて即勝ちできる自殺手を回避
-    if (state.rules.gravityMode && m.z + 1 < C4_3D_SIZE) {
-      sim[m.z + 1][m.row][m.col] = oppDisc;
-      const givesOppWin = findConnect4_3DWinningLine(sim, oppDisc) !== null;
-      sim[m.z + 1][m.row][m.col] = 0;
-      if (givesOppWin) {
-        score -= 5000;
+  const branchLimit = state.rules.gravityMode ? 16 : difficulty === 'strongest' ? 14 : 12;
+  const rootMoves = quickScored.slice(0, branchLimit).map((x) => x.move);
+
+  if (difficulty === 'strong') {
+    const depth = state.rules.gravityMode ? 3 : 2;
+    const ctx: C43DSearchCtx = { deadline: Date.now() + 65, aborted: false, nodes: 0, branchLimit };
+    let bestMove = rootMoves[0];
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
+    for (const m of rootMoves) {
+      sim[m.z][m.row][m.col] = bot.disc;
+      const score = connect4_3DMinimax(
+        sim,
+        depth - 1,
+        alpha,
+        Infinity,
+        oppDisc,
+        bot.disc,
+        state.rules.gravityMode,
+        ctx
+      );
+      sim[m.z][m.row][m.col] = 0;
+      if (ctx.aborted) break;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = m;
       }
+      if (score > alpha) alpha = score;
     }
+    return { type: 'place', payload: bestMove };
+  }
 
-    sim[m.z][m.row][m.col] = 0;
+  // strongest: 反復深化 Alpha-Beta（時間予算 90ms）
+  const maxDepth = state.rules.gravityMode ? 5 : 3;
+  const deadline = Date.now() + 90;
+  let bestMove = rootMoves[0];
+  let ordered = [...rootMoves];
 
-    // 中央8マスと角8マスは通過ライン数（7本）が最も多い強ポジション
-    if (isCenterCell(m)) {
-      score += 22;
-    } else if (isCornerCell(m)) {
-      score += 12;
+  for (let depth = 2; depth <= maxDepth; depth++) {
+    const ctx: C43DSearchCtx = { deadline, aborted: false, nodes: 0, branchLimit };
+    let iterBest = ordered[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    const nextScored: { m: Connect4_3DCoord; s: number }[] = [];
+
+    for (const m of ordered) {
+      sim[m.z][m.row][m.col] = bot.disc;
+      const score = connect4_3DMinimax(
+        sim,
+        depth - 1,
+        alpha,
+        Infinity,
+        oppDisc,
+        bot.disc,
+        state.rules.gravityMode,
+        ctx
+      );
+      sim[m.z][m.row][m.col] = 0;
+      if (ctx.aborted) break;
+      nextScored.push({ m, s: score });
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBest = m;
+      }
+      if (score > alpha) alpha = score;
     }
-
-    // 同点ゆらぎ
-    score += Math.random() * 2.0;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = m;
+    if (!ctx.aborted) {
+      bestMove = iterBest;
+      ordered = nextScored.sort((a, b) => b.s - a.s).map((x) => x.m);
+      if (iterBestScore >= 90000) break;
+    } else {
+      break;
     }
   }
 

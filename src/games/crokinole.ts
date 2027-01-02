@@ -1,4 +1,5 @@
-import type { CrokinoleRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, CrokinoleRules, PlayerInfo } from '../types/game';
+import { byDifficulty } from './botUtils';
 
 export const CROKINOLE_BOARD_SIZE = 1000;
 export const CROKINOLE_CENTER = 500;
@@ -647,35 +648,65 @@ export function sanitizeCrokinoleState(
   };
 }
 
+interface CrokinoleBotCandidate {
+  angle: number;
+  vx: number;
+  vy: number;
+  value: number;
+}
+
 /**
  * 相手の高得点ディスク弾き出し or 中央20点ホール狙いをシミュレーション評価して選ぶBot
  */
 export function computeCrokinoleBotAction(
-  state: CrokinoleInternalState
+  state: CrokinoleInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
   const shooterIndex = state.turnIndex;
   const opponentIndex: 0 | 1 = shooterIndex === 0 ? 1 : 0;
   const range = getCrokinoleShootAngleRange(shooterIndex);
+  const oppRange = getCrokinoleShootAngleRange(opponentIndex);
+  const oppShootCenter = getCrokinoleShootPosFromAngle(oppRange.center);
 
   const boardDiscs = state.discs.filter((d) => d.status === 'board');
   const oppDiscs = boardDiscs.filter((d) => d.ownerIndex === opponentIndex);
 
-  let bestValue = -Infinity;
-  let bestShot: { angle: number; vx: number; vy: number } | null = null;
+  const myDiscsLeft = state.players[shooterIndex].discsLeft;
+  const oppDiscsLeft = state.players[opponentIndex].discsLeft;
+  const isFinalHammerShot = myDiscsLeft === 1 && oppDiscsLeft === 0;
+  const baseHole20Diff =
+    (state.players[shooterIndex].roundHole20Count -
+      state.players[opponentIndex].roundHole20Count) *
+    20;
 
-  const evaluateShot = (rawAngle: number, targetX: number, targetY: number, speed: number) => {
-    const angle = resolveCrokinoleShootAngle(boardDiscs, rawAngle, shooterIndex);
+  const maxAngleJitterDeg = byDifficulty(difficulty, 4.2, 1.4, 0.3);
+  const speedJitterFrac = byDifficulty(difficulty, 0.1, 0.035, 0.01);
+
+  const isShieldedByPeg = (x: number, y: number): boolean => {
+    const dx = x - oppShootCenter.x;
+    const dy = y - oppShootCenter.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1) return false;
+    for (const peg of CROKINOLE_PEGS) {
+      const t = ((peg.x - oppShootCenter.x) * dx + (peg.y - oppShootCenter.y) * dy) / lenSq;
+      if (t <= 0.1 || t >= 0.98) continue;
+      const px = oppShootCenter.x + t * dx;
+      const py = oppShootCenter.y + t * dy;
+      if (Math.hypot(peg.x - px, peg.y - py) <= CROKINOLE_PEG_RADIUS + CROKINOLE_DISC_RADIUS * 0.72) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const simulateAndScore = (
+    angle: number,
+    vx: number,
+    vy: number
+  ): number => {
     const start = getCrokinoleShootPosFromAngle(angle);
-    const dx = targetX - start.x;
-    const dy = targetY - start.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 20) return;
-
-    const ux = dx / dist;
-    const uy = dy / dist;
-
     const testDiscs: CrokinoleDisc[] = [
       ...cloneDiscs(boardDiscs),
       {
@@ -683,8 +714,8 @@ export function computeCrokinoleBotAction(
         ownerIndex: shooterIndex,
         x: start.x,
         y: start.y,
-        vx: ux * speed,
-        vy: uy * speed,
+        vx,
+        vy,
         status: 'board',
       },
     ];
@@ -703,52 +734,261 @@ export function computeCrokinoleBotAction(
       if (!res.moving) break;
     }
 
-    let ownPts = own20 * 24; // 20点ホールを高評価
-    let oppPts = opp20 * 24;
+    if (difficulty !== 'strongest') {
+      let ownPts = own20 * 24;
+      let oppPts = opp20 * 24;
+      for (const d of testDiscs) {
+        if (d.status !== 'board') continue;
+        const pts = getCrokinoleDiscScore(d.x, d.y);
+        if (d.ownerIndex === shooterIndex) ownPts += pts;
+        else oppPts += pts;
+      }
+      return ownPts - oppPts;
+    }
+
+    // strongest: 残りディスク数・最終ハンマー・ペグ裏防御・20点永続性を精密評価
+    let ownBoardPts = 0;
+    let oppBoardPts = 0;
+    let tacticalBonus = 0;
+
     for (const d of testDiscs) {
       if (d.status !== 'board') continue;
       const pts = getCrokinoleDiscScore(d.x, d.y);
-      if (d.ownerIndex === shooterIndex) ownPts += pts;
-      else oppPts += pts;
+      if (d.ownerIndex === shooterIndex) {
+        ownBoardPts += pts;
+        if (!isFinalHammerShot && oppDiscsLeft > 0) {
+          if (isShieldedByPeg(d.x, d.y)) {
+            tacticalBonus += pts >= 15 ? 4.5 : 2.5;
+          }
+          const centerDist = Math.hypot(d.x - CROKINOLE_CENTER, d.y - CROKINOLE_CENTER);
+          if (centerDist > CROKINOLE_RING10_RADIUS + 85) {
+            tacticalBonus -= 1.5; // 外縁寄りは弾かれやすい
+          }
+        }
+      } else {
+        oppBoardPts += pts;
+      }
     }
 
-    const value = ownPts - oppPts;
-    if (value > bestValue) {
-      bestValue = value;
-      bestShot = { angle, vx: ux * speed, vy: uy * speed };
+    const totalRoundDiff = baseHole20Diff + (own20 - opp20) * 20 + (ownBoardPts - oppBoardPts);
+
+    if (isFinalHammerShot) {
+      // 最終ショットは確定ラウンド点差のみを厳密最適化（勝敗逆転にボーナス）
+      const winBonus = totalRoundDiff > 0 ? 12 : totalRoundDiff === 0 ? 3 : 0;
+      return totalRoundDiff * 1.5 + winBonus;
     }
+
+    // 相手の手番が残る場合は、弾き出されない20点ホールを盤面点より高く評価
+    const hole20Bonus = own20 * (oppDiscsLeft > 0 ? 5.5 : 2.0) - opp20 * 5.5;
+    const shotDisc = testDiscs.find((d) => d.id === 'bot_test');
+    const selfGutterPenalty = shotDisc && shotDisc.status === 'gutter' ? -2.5 : 0;
+    return totalRoundDiff + hole20Bonus + tacticalBonus + selfGutterPenalty;
   };
 
-  // 1. 中央20点ホール狙い（複数角度・複数スピード）
-  const sampleAngles = [
-    range.center,
-    range.center - 0.25,
-    range.center + 0.25,
-    range.center - 0.48,
-    range.center + 0.48,
-  ];
-  for (const ang of sampleAngles) {
-    evaluateShot(ang, CROKINOLE_CENTER, CROKINOLE_CENTER, 16.5);
-    evaluateShot(ang, CROKINOLE_CENTER, CROKINOLE_CENTER, 18.2);
-    evaluateShot(ang, CROKINOLE_CENTER, CROKINOLE_CENTER, 20.5);
+  const candidates: CrokinoleBotCandidate[] = [];
+  const startTime = Date.now();
+  const searchDeadline = startTime + 75;
+
+  const evaluateShot = (rawAngle: number, targetX: number, targetY: number, speed: number) => {
+    const angle = resolveCrokinoleShootAngle(boardDiscs, rawAngle, shooterIndex);
+    const start = getCrokinoleShootPosFromAngle(angle);
+    const dx = targetX - start.x;
+    const dy = targetY - start.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 20) return;
+
+    const clampedSpeed = Math.max(
+      CROKINOLE_MIN_SHOT_SPEED,
+      Math.min(CROKINOLE_MAX_SHOT_SPEED, speed)
+    );
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const vx = ux * clampedSpeed;
+    const vy = uy * clampedSpeed;
+    const value = simulateAndScore(angle, vx, vy);
+
+    candidates.push({ angle, vx, vy, value });
+  };
+
+  // 1. 中央20点ホール狙い
+  const hole20Angles = byDifficulty<number[]>(
+    difficulty,
+    [range.center, range.center - 0.32, range.center + 0.32],
+    [
+      range.center,
+      range.center - 0.16,
+      range.center + 0.16,
+      range.center - 0.32,
+      range.center + 0.32,
+      range.center - 0.5,
+      range.center + 0.5,
+    ],
+    [
+      range.center,
+      range.center - 0.13,
+      range.center + 0.13,
+      range.center - 0.27,
+      range.center + 0.27,
+      range.center - 0.42,
+      range.center + 0.42,
+      range.center - 0.56,
+      range.center + 0.56,
+    ]
+  );
+
+  const hole20Speeds = byDifficulty<number[]>(
+    difficulty,
+    [17.2, 19.8],
+    [15.8, 17.2, 18.8, 21.0],
+    [15.4, 16.6, 17.8, 19.2, 21.0]
+  );
+
+  for (const ang of hole20Angles) {
+    for (const sp of hole20Speeds) {
+      if (difficulty === 'strongest' && Date.now() > searchDeadline) break;
+      evaluateShot(ang, CROKINOLE_CENTER, CROKINOLE_CENTER, sp);
+    }
   }
 
-  // 2. 相手ディスクへの弾き出しショット
-  for (const opp of oppDiscs) {
-    const oppAngles = [range.center, range.center - 0.35, range.center + 0.35];
-    for (const ang of oppAngles) {
-      evaluateShot(ang, opp.x, opp.y, 26);
-      evaluateShot(ang, opp.x, opp.y, 33);
+  // 2. 相手ディスクへの弾き出しショット（高得点ディスク優先）
+  const sortedOpp = [...oppDiscs].sort(
+    (a, b) => getCrokinoleDiscScore(b.x, b.y) - getCrokinoleDiscScore(a.x, a.y)
+  );
+  const maxOppTargets = difficulty === 'strongest' ? Math.min(sortedOpp.length, 5) : sortedOpp.length;
+
+  for (let i = 0; i < maxOppTargets; i++) {
+    const opp = sortedOpp[i];
+    if (difficulty === 'strongest' && Date.now() > searchDeadline) break;
+
+    if (difficulty === 'normal') {
+      const oppAngles = [range.center, range.center - 0.35, range.center + 0.35];
+      for (const ang of oppAngles.slice(0, 2)) {
+        evaluateShot(ang, opp.x, opp.y, 29);
+      }
+    } else if (difficulty === 'strong') {
+      const oppAngles = [
+        range.center,
+        range.center - 0.22,
+        range.center + 0.22,
+        range.center - 0.46,
+        range.center + 0.46,
+      ];
+      for (const ang of oppAngles) {
+        evaluateShot(ang, opp.x, opp.y, 23);
+        evaluateShot(ang, opp.x, opp.y, 29);
+        evaluateShot(ang, opp.x, opp.y, 36);
+      }
+    } else {
+      // strongest: 正面ノックアウト + オフセット（ヒット＆ステイ）角度を探索
+      const oppAngles = [
+        range.center,
+        range.center - 0.25,
+        range.center + 0.25,
+        range.center - 0.5,
+        range.center + 0.5,
+      ];
+      for (const ang of oppAngles) {
+        if (Date.now() > searchDeadline) break;
+        const resolved = resolveCrokinoleShootAngle(boardDiscs, ang, shooterIndex);
+        const start = getCrokinoleShootPosFromAngle(resolved);
+        const dx = opp.x - start.x;
+        const dy = opp.y - start.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 25) continue;
+        const perpX = -dy / dist;
+        const perpY = dx / dist;
+
+        // 正面直撃（中速・高速）
+        evaluateShot(resolved, opp.x, opp.y, 22);
+        evaluateShot(resolved, opp.x, opp.y, 30);
+        evaluateShot(resolved, opp.x, opp.y, 38);
+
+        // オフセット角によるヒット＆ステイ（相手を弾きつつ自ディスクを15点/10点圏に残す）
+        for (const offset of [-16, 16]) {
+          evaluateShot(resolved, opp.x + perpX * offset, opp.y + perpY * offset, 26);
+          evaluateShot(resolved, opp.x + perpX * offset, opp.y + perpY * offset, 34);
+        }
+      }
+    }
+  }
+
+  // 3. strongest 専用: ペグ裏へのディフェンシブ配置ショット（相手手番が残っている時）
+  if (difficulty === 'strongest' && !isFinalHammerShot && oppDiscsLeft > 0 && Date.now() < searchDeadline) {
+    for (const peg of CROKINOLE_PEGS) {
+      if (Date.now() > searchDeadline) break;
+      const dx = peg.x - oppShootCenter.x;
+      const dy = peg.y - oppShootCenter.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) continue;
+      // 相手の射線から見てペグの真裏に隠れるスポット
+      const hideDist = CROKINOLE_PEG_RADIUS + CROKINOLE_DISC_RADIUS + 8;
+      const hideX = peg.x + (dx / dist) * hideDist;
+      const hideY = peg.y + (dy / dist) * hideDist;
+      // 15点圏または10点圏の内側に収まるスポットのみ
+      if (Math.hypot(hideX - CROKINOLE_CENTER, hideY - CROKINOLE_CENTER) > CROKINOLE_RING10_RADIUS - 30) {
+        continue;
+      }
+      for (const ang of [range.center - 0.45, range.center + 0.45]) {
+        const start = getCrokinoleShootPosFromAngle(ang);
+        const sDist = Math.hypot(hideX - start.x, hideY - start.y);
+        const softSpeed = Math.min(22, Math.max(12.5, sDist * 0.036 + 3.2));
+        evaluateShot(ang, hideX, hideY, softSpeed);
+      }
+    }
+  }
+
+  let bestShot: { angle: number; vx: number; vy: number } | null = null;
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.value - a.value);
+
+    if (difficulty === 'strongest') {
+      // 上位8候補に対して ±0.4度 のペグ接触・ロバスト性検証を実施
+      const checkRad = (0.4 * Math.PI) / 180;
+      const topPool = candidates.slice(0, 8);
+      const robustDeadline = startTime + 105;
+
+      let bestRobustVal = -Infinity;
+      let bestRobust = topPool[0];
+
+      for (const cand of topPool) {
+        if (Date.now() > robustDeadline) break;
+        const speed = Math.hypot(cand.vx, cand.vy);
+        const baseAng = Math.atan2(cand.vy, cand.vx);
+
+        const leftVal = simulateAndScore(
+          cand.angle,
+          Math.cos(baseAng - checkRad) * speed,
+          Math.sin(baseAng - checkRad) * speed
+        );
+        const rightVal = simulateAndScore(
+          cand.angle,
+          Math.cos(baseAng + checkRad) * speed,
+          Math.sin(baseAng + checkRad) * speed
+        );
+
+        const worstEdge = Math.min(leftVal, rightVal);
+        const clipPenalty = cand.value - worstEdge > 12 ? (cand.value - worstEdge) * 0.35 : 0;
+        const robustVal = cand.value * 0.5 + leftVal * 0.25 + rightVal * 0.25 - clipPenalty;
+
+        if (robustVal > bestRobustVal) {
+          bestRobustVal = robustVal;
+          bestRobust = cand;
+        }
+      }
+
+      bestShot = { angle: bestRobust.angle, vx: bestRobust.vx, vy: bestRobust.vy };
+    } else {
+      bestShot = { angle: candidates[0].angle, vx: candidates[0].vx, vy: candidates[0].vy };
     }
   }
 
   const applyHumanJitter = (shot: { angle: number; vx: number; vy: number }) => {
     const baseSpeed = Math.hypot(shot.vx, shot.vy);
     const baseAngle = Math.atan2(shot.vy, shot.vx);
-    // 人間らしい自然な角度ブレ（±2.5度）と速度ブレ（±6%）
-    const maxAngleJitterRad = (2.5 * Math.PI) / 180;
+    const maxAngleJitterRad = (maxAngleJitterDeg * Math.PI) / 180;
     const angleJitter = (Math.random() - 0.5) * 2 * maxAngleJitterRad;
-    const speedScale = 0.94 + Math.random() * 0.12;
+    const speedScale = 1 + (Math.random() - 0.5) * 2 * speedJitterFrac;
     const clampedSpeed = Math.max(
       CROKINOLE_MIN_SHOT_SPEED,
       Math.min(CROKINOLE_MAX_SHOT_SPEED, baseSpeed * speedScale)

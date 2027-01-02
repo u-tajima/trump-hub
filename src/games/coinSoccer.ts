@@ -1,4 +1,5 @@
-import type { CoinSoccerRules, PlayerInfo } from '../types/game';
+import type { CoinSoccerRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { byDifficulty } from './botUtils';
 
 export const COIN_SOCCER_WIDTH = 600;
 export const COIN_SOCCER_HEIGHT = 900;
@@ -674,11 +675,141 @@ export function sanitizeCoinSoccerState(
   };
 }
 
+interface CoinSoccerBotCandidate {
+  coinIndex: CoinIndex;
+  vx: number;
+  vy: number;
+  score: number;
+  isGoal: boolean;
+}
+
+function simulateCoinSoccerCandidate(
+  coins: readonly [CoinSoccerCoin, CoinSoccerCoin, CoinSoccerCoin],
+  coinIndex: CoinIndex,
+  vx: number,
+  vy: number
+): {
+  simCoins: [CoinSoccerCoin, CoinSoccerCoin, CoinSoccerCoin];
+  passedGate: boolean;
+  collided: boolean;
+  goal: 'top' | 'bottom' | null;
+  wentOut: boolean;
+} {
+  const simCoins = cloneCoins(coins);
+  simCoins[coinIndex].vx = vx;
+  simCoins[coinIndex].vy = vy;
+
+  let passedGate = false;
+  let collided = false;
+  let goal: 'top' | 'bottom' | null = null;
+  let wentOut = false;
+
+  for (let step = 0; step < COIN_SOCCER_MAX_STEPS; step++) {
+    const res = simulateCoinSoccerStep(simCoins, coinIndex);
+    if (res.passedGateNow) passedGate = true;
+    if (res.collidedWithCoin) {
+      collided = true;
+      break;
+    }
+    if (res.goalScored) {
+      goal = res.goalScored;
+      break;
+    }
+    if (res.wentOutOfBounds) {
+      wentOut = true;
+      break;
+    }
+    if (!res.moving) break;
+  }
+
+  return { simCoins, passedGate, collided, goal, wentOut };
+}
+
+function evaluatePostShotTriangle(
+  coins: [CoinSoccerCoin, CoinSoccerCoin, CoinSoccerCoin],
+  targetGoalY: number,
+  goalCenterX: number
+): number {
+  const c0 = coins[0];
+  const c1 = coins[1];
+  const c2 = coins[2];
+
+  // 三角形の3辺の長さと面積（広いゲート & 潰れていない形を高評価）
+  const d01 = Math.hypot(c1.x - c0.x, c1.y - c0.y);
+  const d12 = Math.hypot(c2.x - c1.x, c2.y - c1.y);
+  const d20 = Math.hypot(c0.x - c2.x, c0.y - c2.y);
+  const minEdge = Math.min(d01, d12, d20);
+  const maxEdge = Math.max(d01, d12, d20);
+  const area = Math.abs((c1.x - c0.x) * (c2.y - c0.y) - (c2.x - c0.x) * (c1.y - c0.y)) * 0.5;
+
+  let bonus = 0;
+  const passableGate = COIN_SOCCER_COIN_RADIUS * 2.45;
+  if (minEdge < passableGate) {
+    bonus -= (passableGate - minEdge) * 3.5;
+  } else {
+    bonus += Math.min(130, (minEdge - passableGate) * 0.85);
+  }
+  if (maxEdge > 340) {
+    bonus -= (maxEdge - 340) * 0.35;
+  }
+  bonus += Math.min(120, area * 0.008);
+
+  // 次手にいずれかのコインからゴールへの開けたシュートラインがあるかチェック
+  let bestOpenShotBonus = 0;
+  const clearance = COIN_SOCCER_COIN_RADIUS * 2.18;
+  for (let i = 0; i < 3; i++) {
+    const shooter = coins[i];
+    const [o1, o2] = getOtherCoinIndices(i as CoinIndex);
+    const others = [coins[o1], coins[o2]];
+
+    for (const gx of [goalCenterX, goalCenterX - 45, goalCenterX + 45]) {
+      const dx = gx - shooter.x;
+      const dy = targetGoalY - shooter.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 20 || dist > 560) continue;
+      const lenSq = dist * dist;
+      let blocked = false;
+      for (const o of others) {
+        const t = ((o.x - shooter.x) * dx + (o.y - shooter.y) * dy) / lenSq;
+        if (t <= 0.02 || t >= 0.98) continue;
+        const px = shooter.x + t * dx;
+        const py = shooter.y + t * dy;
+        if (Math.hypot(o.x - px, o.y - py) < clearance) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        const openScore = Math.max(0, 260 - dist * 0.36);
+        if (openScore > bestOpenShotBonus) bestOpenShotBonus = openScore;
+      }
+    }
+  }
+  bonus += bestOpenShotBonus;
+
+  // タッチラインぎりぎりの危険位置を軽ペナルティ
+  const safePad = COIN_SOCCER_WALL_INSET + COIN_SOCCER_COIN_RADIUS + 18;
+  for (const c of coins) {
+    const wallMargin = Math.min(
+      c.x - safePad,
+      COIN_SOCCER_WIDTH - safePad - c.x,
+      c.y - safePad,
+      COIN_SOCCER_HEIGHT - safePad - c.y
+    );
+    if (wallMargin < 0) {
+      bonus += wallMargin * 2.2;
+    }
+  }
+
+  return bonus;
+}
+
 /**
  * 3枚のうち最適な1枚を選び、直接ゴールまたはゲート通過で相手ゴールへ近づけるBot
  */
 export function computeCoinSoccerBotAction(
-  state: CoinSoccerInternalState
+  state: CoinSoccerInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
@@ -688,47 +819,30 @@ export function computeCoinSoccerBotAction(
     shooterIndex === 0 ? COIN_SOCCER_WALL_INSET : COIN_SOCCER_HEIGHT - COIN_SOCCER_WALL_INSET;
   const goalCenterX = COIN_SOCCER_WIDTH / 2;
 
-  let bestScore = -Infinity;
-  let bestAction: { coinIndex: CoinIndex; vx: number; vy: number } | null = null;
+  const maxAngleJitterDeg = byDifficulty(difficulty, 4.2, 1.4, 0.3);
+  const speedJitterFrac = byDifficulty(difficulty, 0.1, 0.035, 0.01);
+
+  const candidates: CoinSoccerBotCandidate[] = [];
+  const startTime = Date.now();
+  const simDeadline = startTime + 85;
 
   const evaluateCandidate = (coinIndex: CoinIndex, dirX: number, dirY: number, speed: number) => {
-    const simCoins = cloneCoins(state.coins);
-    simCoins[coinIndex].vx = dirX * speed;
-    simCoins[coinIndex].vy = dirY * speed;
+    const clampedSpeed = Math.max(COIN_SOCCER_MIN_SPEED, Math.min(COIN_SOCCER_MAX_SPEED, speed));
+    const vx = dirX * clampedSpeed;
+    const vy = dirY * clampedSpeed;
+    const sim = simulateCoinSoccerCandidate(state.coins, coinIndex, vx, vy);
 
-    let passedGate = false;
-    let collided = false;
-    let goal: 'top' | 'bottom' | null = null;
-    let wentOut = false;
-
-    for (let step = 0; step < COIN_SOCCER_MAX_STEPS; step++) {
-      const res = simulateCoinSoccerStep(simCoins, coinIndex);
-      if (res.passedGateNow) passedGate = true;
-      if (res.collidedWithCoin) {
-        collided = true;
-        break;
-      }
-      if (res.goalScored) {
-        goal = res.goalScored;
-        break;
-      }
-      if (res.wentOutOfBounds) {
-        wentOut = true;
-        break;
-      }
-      if (!res.moving) break;
-    }
-
-    if (collided || wentOut) return;
-    if (goal && goal !== targetGoal) return;
+    if (sim.collided || sim.wentOut) return;
+    if (sim.goal && sim.goal !== targetGoal) return;
 
     let score = 0;
-    if (goal === targetGoal) {
-      // 1撃ゴール禁止：まだ間通しパスを成功させていないターンでは直接ゴールを避ける
+    let isGoal = false;
+    if (sim.goal === targetGoal) {
       if (state.passStreak === 0) return;
-      score = 10000 + (passedGate ? 500 : 0) - speed * 2;
-    } else if (passedGate) {
-      const endCoin = simCoins[coinIndex];
+      isGoal = true;
+      score = 10000 + (sim.passedGate ? 500 : 0) - clampedSpeed * 2;
+    } else if (sim.passedGate) {
+      const endCoin = sim.simCoins[coinIndex];
       const distToGoal = Math.hypot(endCoin.x - goalCenterX, endCoin.y - targetGoalY);
       const startDist = Math.hypot(
         state.coins[coinIndex].x - goalCenterX,
@@ -737,19 +851,30 @@ export function computeCoinSoccerBotAction(
       const progress = startDist - distToGoal;
       const centerBonus = 120 - Math.abs(endCoin.x - goalCenterX) * 0.4;
       score = 1000 + progress * 2.2 - distToGoal * 0.5 + centerBonus;
+
+      if (difficulty === 'strongest') {
+        score += evaluatePostShotTriangle(sim.simCoins, targetGoalY, goalCenterX);
+      }
     } else {
       return;
     }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestAction = {
-        coinIndex,
-        vx: dirX * speed,
-        vy: dirY * speed,
-      };
-    }
+    candidates.push({ coinIndex, vx, vy, score, isGoal });
   };
+
+  const goalOffsets = byDifficulty<readonly number[]>(
+    difficulty,
+    [0],
+    [0, -34, 34, -64, 64],
+    [0, -22, 22, -46, 46, -68, 68]
+  );
+
+  const gatePoints = byDifficulty<readonly number[]>(
+    difficulty,
+    [0.5],
+    [0.5, 0.36, 0.64, 0.25, 0.75],
+    [0.5, 0.41, 0.59, 0.32, 0.68, 0.23, 0.77]
+  );
 
   const coinIndices: CoinIndex[] = [0, 1, 2];
   for (const idx of coinIndices) {
@@ -758,10 +883,10 @@ export function computeCoinSoccerBotAction(
     const a = state.coins[o1];
     const b = state.coins[o2];
 
-    // 1. 直接ゴール狙い（シュート解放後のみ：中央・左右やや内側）
+    // 1. 直接ゴール狙い（シュート解放後のみ）
     if (state.passStreak >= 1) {
-      const goalTargetsX = [goalCenterX, goalCenterX - 42, goalCenterX + 42];
-      for (const gx of goalTargetsX) {
+      for (const offset of goalOffsets) {
+        const gx = goalCenterX + offset;
         const dx = gx - c.x;
         const dy = targetGoalY - c.y;
         const dist = Math.hypot(dx, dy);
@@ -770,16 +895,39 @@ export function computeCoinSoccerBotAction(
         const uy = dy / dist;
         const neededSpeed = Math.min(COIN_SOCCER_MAX_SPEED, Math.max(9, dist * 0.036 + 5));
         evaluateCandidate(idx, ux, uy, neededSpeed);
-        if (neededSpeed + 3.5 <= COIN_SOCCER_MAX_SPEED) {
+        if (difficulty !== 'normal' && neededSpeed + 3.5 <= COIN_SOCCER_MAX_SPEED) {
           evaluateCandidate(idx, ux, uy, neededSpeed + 3.5);
+        }
+        if (difficulty === 'strongest' && neededSpeed - 2.2 >= COIN_SOCCER_MIN_SPEED) {
+          evaluateCandidate(idx, ux, uy, neededSpeed - 2.2);
+        }
+      }
+
+      // strongest: ゴールポスト内側バンク/クッションショット候補
+      if (difficulty === 'strongest') {
+        const postY = targetGoalY;
+        const bankTargets = [
+          { x: COIN_SOCCER_GOAL_LEFT + COIN_SOCCER_POST_RADIUS + 4, y: postY },
+          { x: COIN_SOCCER_GOAL_RIGHT - COIN_SOCCER_POST_RADIUS - 4, y: postY },
+          { x: COIN_SOCCER_GOAL_LEFT + COIN_SOCCER_POST_RADIUS + 14, y: postY },
+          { x: COIN_SOCCER_GOAL_RIGHT - COIN_SOCCER_POST_RADIUS - 14, y: postY },
+        ];
+        for (const bt of bankTargets) {
+          const dx = bt.x - c.x;
+          const dy = bt.y - c.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 15) continue;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const sp = Math.min(COIN_SOCCER_MAX_SPEED, Math.max(11, dist * 0.042 + 6));
+          evaluateCandidate(idx, ux, uy, sp);
         }
       }
     }
 
-    // 2. ゲート（残り2枚の中点付近）を通過するショット
+    // 2. ゲート（残り2枚の間）を通過するショット
     const gateWidth = Math.hypot(b.x - a.x, b.y - a.y);
-    if (gateWidth > COIN_SOCCER_COIN_RADIUS * 2.15) {
-      const gatePoints = [0.5, 0.38, 0.62];
+    if (gateWidth > COIN_SOCCER_COIN_RADIUS * 2.1) {
       for (const frac of gatePoints) {
         const mx = a.x + (b.x - a.x) * frac;
         const my = a.y + (b.y - a.y) * frac;
@@ -790,33 +938,117 @@ export function computeCoinSoccerBotAction(
         const ux = dx / dist;
         const uy = dy / dist;
 
-        const speeds = [
-          Math.max(6.5, dist * 0.032 + 3.2),
-          Math.max(9.5, dist * 0.044 + 5),
-          Math.min(COIN_SOCCER_MAX_SPEED * 0.88, dist * 0.056 + 7.5),
-        ];
+        const speeds =
+          difficulty === 'normal'
+            ? [
+                Math.max(7.0, dist * 0.034 + 3.4),
+                Math.min(COIN_SOCCER_MAX_SPEED * 0.85, dist * 0.05 + 6.2),
+              ]
+            : difficulty === 'strong'
+            ? [
+                Math.max(6.5, dist * 0.032 + 3.2),
+                Math.max(9.5, dist * 0.044 + 5),
+                Math.min(COIN_SOCCER_MAX_SPEED * 0.88, dist * 0.056 + 7.5),
+              ]
+            : [
+                Math.max(6.0, dist * 0.029 + 2.8),
+                Math.max(8.5, dist * 0.039 + 4.3),
+                Math.max(11.0, dist * 0.049 + 6.0),
+                Math.min(COIN_SOCCER_MAX_SPEED * 0.92, dist * 0.06 + 8.0),
+              ];
+
         for (const sp of speeds) {
+          if (Date.now() > simDeadline) break;
           evaluateCandidate(idx, ux, uy, Math.min(COIN_SOCCER_MAX_SPEED, sp));
+        }
+      }
+    }
+
+    // strongest: ゴールポストを使ったバンクパス（直接ゲートが狭い場合のクッション候補）
+    if (difficulty === 'strongest' && Date.now() < simDeadline) {
+      for (const post of COIN_SOCCER_POSTS) {
+        const dx = post.x - c.x;
+        const dy = post.y - c.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 40 || dist > 550) continue;
+        const baseAng = Math.atan2(dy, dx);
+        for (const angOff of [-0.045, 0.045]) {
+          const ang = baseAng + angOff;
+          const sp = Math.min(COIN_SOCCER_MAX_SPEED * 0.9, Math.max(12, dist * 0.045 + 6));
+          evaluateCandidate(idx, Math.cos(ang), Math.sin(ang), sp);
         }
       }
     }
   }
 
+  let bestAction: { coinIndex: CoinIndex; vx: number; vy: number } | null = null;
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score);
+
+    if (difficulty === 'strongest') {
+      // 上位候補に対して ±0.6度のジッター耐性チェックを実施（かすりファウル回避）
+      const checkRad = (0.6 * Math.PI) / 180;
+      const topPool = candidates.slice(0, 10);
+      let bestRobustScore = -Infinity;
+      let bestRobust = topPool[0];
+
+      for (const cand of topPool) {
+        const speed = Math.hypot(cand.vx, cand.vy);
+        const baseAng = Math.atan2(cand.vy, cand.vx);
+        let penalty = 0;
+
+        for (const delta of [-checkRad, checkRad]) {
+          const testAng = baseAng + delta;
+          const res = simulateCoinSoccerCandidate(
+            state.coins,
+            cand.coinIndex,
+            Math.cos(testAng) * speed,
+            Math.sin(testAng) * speed
+          );
+          if (res.collided || res.wentOut || (res.goal && res.goal !== targetGoal)) {
+            penalty += cand.isGoal ? 4500 : 850;
+          } else if (cand.isGoal && res.goal !== targetGoal) {
+            penalty += 2200;
+          } else if (!cand.isGoal && !res.passedGate) {
+            penalty += 600;
+          }
+        }
+
+        const robustScore = cand.score - penalty;
+        if (robustScore > bestRobustScore) {
+          bestRobustScore = robustScore;
+          bestRobust = cand;
+        }
+      }
+
+      bestAction = {
+        coinIndex: bestRobust.coinIndex,
+        vx: bestRobust.vx,
+        vy: bestRobust.vy,
+      };
+    } else {
+      bestAction = {
+        coinIndex: candidates[0].coinIndex,
+        vx: candidates[0].vx,
+        vy: candidates[0].vy,
+      };
+    }
+  }
+
   if (bestAction !== null) {
-    const chosen: { coinIndex: CoinIndex; vx: number; vy: number } = bestAction;
-    // 人間らしい自然なブレ（角度 ±2.5度、速度 ±6%）
-    const angleJitter = (Math.random() - 0.5) * 2 * ((2.5 * Math.PI) / 180);
-    const speedFactor = 1 + (Math.random() - 0.5) * 0.12;
-    const baseSpeed = Math.hypot(chosen.vx, chosen.vy);
+    const angleJitter = (Math.random() - 0.5) * 2 * ((maxAngleJitterDeg * Math.PI) / 180);
+    const speedFactor = 1 + (Math.random() - 0.5) * 2 * speedJitterFrac;
+    const baseSpeed = Math.hypot(bestAction.vx, bestAction.vy);
     const nextSpeed = Math.max(
       COIN_SOCCER_MIN_SPEED,
       Math.min(COIN_SOCCER_MAX_SPEED, baseSpeed * speedFactor)
     );
-    const baseAngle = Math.atan2(chosen.vy, chosen.vx) + angleJitter;
+    const baseAngle = Math.atan2(bestAction.vy, bestAction.vx) + angleJitter;
     return {
       type: 'flick',
       payload: {
-        coinIndex: chosen.coinIndex,
+        coinIndex: bestAction.coinIndex,
         vx: Math.cos(baseAngle) * nextSpeed,
         vy: Math.sin(baseAngle) * nextSpeed,
       },

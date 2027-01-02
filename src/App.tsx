@@ -14,7 +14,14 @@ import {
 } from './games/engineDispatcher';
 import { GAME_REGISTRY } from './games/registry';
 import { GuestPeerSession, HostPeerSession } from './network/peerManager';
-import type { GameId, GameRulesMap, LobbyState, PlayerInfo, ScoreBoardRoomRules } from './types/game';
+import type {
+  CpuDifficulty,
+  GameId,
+  GameRulesMap,
+  LobbyState,
+  PlayerInfo,
+  ScoreBoardRoomRules,
+} from './types/game';
 import {
   getLocalControlledPlayers,
   type HostLocalView,
@@ -59,6 +66,11 @@ export function App() {
   const [activeTool, setActiveTool] = useState<'dice' | 'roulette' | null>(null);
   const [roomScoreBoard, setRoomScoreBoard] = useState<ScoreBoardState | null>(null);
   const [showScoreModal, setShowScoreModal] = useState<boolean>(false);
+  const [defaultBotDifficulty, setDefaultBotDifficulty] = useState<CpuDifficulty>(() => {
+    const saved = localStorage.getItem('trump_hub_cpu_difficulty');
+    if (saved === 'normal' || saved === 'strong' || saved === 'strongest') return saved;
+    return 'normal';
+  });
 
   const hostSessionRef = useRef<HostPeerSession | null>(null);
   const guestSessionRef = useRef<GuestPeerSession | null>(null);
@@ -152,12 +164,18 @@ export function App() {
   // プレイヤーの操作直後に即座にCPUが反応して見失わないよう、状態変化から一定の思考時間を空けてから実行する
   useEffect(() => {
     if (role !== 'host' || lobby?.phase !== 'playing') return;
-    const minBotDelayMs = lobby.config.gameId === 'speed' ? 650 : 1250;
 
     const timer = window.setInterval(() => {
       const curLobby = lobbyRef.current;
       const curGame = internalGameRef.current;
       if (!curLobby || curLobby.phase !== 'playing' || !curGame) return;
+
+      let minBotDelayMs = 1250;
+      if (curLobby.config.gameId === 'speed') {
+        const speedBot = curLobby.players.find((p) => p.isBot);
+        const diff = speedBot?.botDifficulty ?? 'normal';
+        minBotDelayMs = diff === 'strongest' ? 220 : diff === 'strong' ? 480 : 850;
+      }
 
       // 既にエンジン側で独自タイマーを持つタイムアウト処理（神経衰弱のリセット・ダウトの猶予終了）は遅延させない
       const isDueTimeout =
@@ -175,11 +193,11 @@ export function App() {
         return;
       }
 
-      const updated = tickGameEngine(curLobby.config.gameId, curGame);
+      const updated = tickGameEngine(curLobby.config.gameId, curGame, curLobby.players);
       if (updated) {
         syncAllClients(curLobby, updated);
       }
-    }, 200);
+    }, 120);
 
     return () => window.clearInterval(timer);
   }, [role, lobby?.phase, lobby?.config.gameId, syncAllClients]);
@@ -353,9 +371,21 @@ export function App() {
       name: `CPU ${botCount}`,
       isHost: false,
       isBot: true,
+      botDifficulty: defaultBotDifficulty,
       connected: true,
     };
     syncAllClients({ ...cur, players: [...cur.players, bot] }, null);
+  };
+
+  const handleUpdateBotDifficulty = (pid: string, difficulty: CpuDifficulty) => {
+    const cur = lobbyRef.current;
+    if (!cur || role !== 'host') return;
+    setDefaultBotDifficulty(difficulty);
+    localStorage.setItem('trump_hub_cpu_difficulty', difficulty);
+    const nextPlayers = cur.players.map((p) =>
+      p.id === pid && p.isBot ? { ...p, botDifficulty: difficulty } : p
+    );
+    syncAllClients({ ...cur, players: nextPlayers }, null);
   };
 
   const handleAddLocalPlayer = () => {
@@ -539,6 +569,7 @@ export function App() {
           isHost={role === 'host'}
           onAddBot={handleAddBot}
           onAddLocalPlayer={handleAddLocalPlayer}
+          onUpdateBotDifficulty={handleUpdateBotDifficulty}
           onRemovePlayer={handleRemovePlayer}
           onUpdateConfig={handleUpdateConfig}
           onStartGame={handleStartGame}

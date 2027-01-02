@@ -1,4 +1,4 @@
-import type { ChinchiroRules, PlayerInfo } from '../types/game';
+import type { ChinchiroRules, CpuDifficulty, PlayerInfo } from '../types/game';
 
 export type ChinchiroRank =
   | 'pinzoro'   // 1-1-1 (5x)
@@ -286,44 +286,190 @@ export function applyChinchiroAction(
   return { state: nextState };
 }
 
+function computeChinchiroExactEV(
+  dealerHand: ChinchiroHand,
+  shonbenEnabled: boolean
+): { ev: number; variance: number; winProb: number } {
+  const s = shonbenEnabled ? 0.03 : 0;
+  const q = 1 - s;
+  const pM = q * 0.5; // 108/216
+  const w = 1 + pM + pM * pM;
+
+  const outcomes: { prob: number; strength: number; mult: number; isHifumi?: boolean }[] = [
+    { prob: q * (1 / 216) * w, strength: 100, mult: 5 }, // pinzoro
+    { prob: q * (5 / 216) * w, strength: 84, mult: 3 },  // arashi (2..6)
+    { prob: q * (6 / 216) * w, strength: 70, mult: 2 },  // shigoro
+    { prob: q * (6 / 216) * w, strength: -20, mult: 2, isHifumi: true }, // hifumi
+    { prob: s * w, strength: -1, mult: 1 },              // shonben
+    { prob: pM * pM * pM, strength: 0, mult: 1 },        // 3x menashi
+  ];
+  const pNormalEach = q * (15 / 216) * w;
+  for (let face = 1; face <= 6; face++) {
+    outcomes.push({ prob: pNormalEach, strength: 10 + face, mult: 1 });
+  }
+
+  let ev = 0;
+  let e2 = 0;
+  let winProb = 0;
+
+  for (const o of outcomes) {
+    let delta = 0;
+    if (o.strength > dealerHand.strength) {
+      delta = o.mult;
+      winProb += o.prob;
+    } else if (o.strength < dealerHand.strength) {
+      delta = -Math.max(dealerHand.multiplier, o.isHifumi ? 2 : 1);
+    }
+    ev += o.prob * delta;
+    e2 += o.prob * delta * delta;
+  }
+
+  return {
+    ev,
+    variance: Math.max(0.25, e2 - ev * ev),
+    winProb,
+  };
+}
+
 export function computeChinchiroBotAction(
-  state: ChinchiroInternalState
+  state: ChinchiroInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   const bot = state.players[state.turnIndex];
   if (bot.doneThisRound) return null;
 
-  // 子のCPUは振る前に親の出目と点差状況から最適期待値（ケリー基準風）で張り額を調整する
+  // 子のCPUは振る前に親の出目と点差状況から張り額を調整する
   if (state.turnIndex !== state.dealerIndex && bot.rollsLeft === 3 && !bot.stakeSet) {
     const dealerHand = state.players[state.dealerIndex]?.currentHand;
     const maxStake = getChinchiroMaxStake(bot.points);
-    const maxLeaderPoints = Math.max(...state.players.map((p) => p.points));
+    const snap5 = (raw: number) => Math.max(5, Math.min(maxStake, Math.round(raw / 5) * 5));
+
+    // === NORMAL: カジュアルな張り額（親4+にも10〜20賭けることがあり、有利時も30〜55%止め、オーラス計算なし） ===
+    if (difficulty === 'normal') {
+      let desired = 10;
+      if (dealerHand) {
+        if (dealerHand.strength <= 0) {
+          const ratio = 0.42 + Math.random() * 0.13; // 42%..55%
+          desired = maxStake * ratio;
+        } else if (dealerHand.strength === 11) {
+          const ratio = 0.35 + Math.random() * 0.18; // 35%..53%
+          desired = maxStake * ratio;
+        } else if (dealerHand.strength === 12) {
+          const ratio = 0.25 + Math.random() * 0.18; // 25%..43%
+          desired = maxStake * ratio;
+        } else if (dealerHand.strength === 13) {
+          const ratio = 0.15 + Math.random() * 0.15;
+          desired = maxStake * ratio;
+        } else {
+          // 親4の目以上でも人間的なブレで10〜20点を張ってしまうことがある
+          const roll = Math.random();
+          desired = roll < 0.45 ? 5 : roll < 0.8 ? 10 : roll < 0.94 ? 15 : 20;
+        }
+      }
+      return { type: 'setStake', payload: { amount: snap5(desired) } };
+    }
+
+    const otherPlayers = state.players.filter((_, idx) => idx !== state.turnIndex);
+    const topOtherPoints = otherPlayers.length > 0
+      ? Math.max(...otherPlayers.map((p) => p.points))
+      : bot.points;
+    const maxLeaderPoints = Math.max(bot.points, topOtherPoints);
     const deficit = Math.max(0, maxLeaderPoints - bot.points);
+    const lead = Math.max(0, bot.points - topOtherPoints);
+    const roundsLeft =
+      state.rules.rounds > 0 ? Math.max(0, state.rules.rounds - state.round) : 99;
     const isFinalRound = state.rules.rounds > 0 && state.round >= state.rules.rounds;
 
+    // === STRONGEST: 厳密期待値＋ケリー基準＋終盤2局のゲーム理論的トーナメント張り ===
+    if (difficulty === 'strongest') {
+      let desired = 5;
+      const dealer = state.players[state.dealerIndex];
+      const dealerIsLeader =
+        dealer !== undefined &&
+        dealer.points === topOtherPoints &&
+        topOtherPoints >= bot.points;
+      const swingFactor = dealerIsLeader ? 2 : 1; // 親がトップなら1点勝ちで点差が2点縮まる
+
+      if (!dealerHand || dealerHand.strength <= 0) {
+        // 親がヒフミ・ションベン・目なし：期待値圧倒的 → 最大張り（ただしリード保護時を除く）
+        desired = maxStake;
+      } else {
+        const stats = computeChinchiroExactEV(dealerHand, state.rules.shonbenEnabled);
+
+        if (stats.ev > 0) {
+          // ケリー基準ベース（ヒフミ2倍負けリスクを加味して通常は破産回避バッファを維持）
+          const kellyFrac = Math.min(0.88, (stats.ev / stats.variance) * 1.15);
+          desired = maxStake * kellyFrac;
+          // 破産回避ガード：通常局は2倍負け（ヒフミ）でも持ち点がプラスに留まる上限（45%以下、極大エッジ時は65%）
+          if (!isFinalRound && bot.points > 25) {
+            const survivalCap = stats.ev >= 0.5 ? bot.points * 0.65 : bot.points * 0.45;
+            desired = Math.min(desired, survivalCap);
+          }
+        } else {
+          // 親4の目以上（期待値マイナス）：原則最小の5点で失点圧縮
+          desired = 5;
+        }
+
+        // トーナメント終盤戦術（残り2局以内）
+        if (state.rules.rounds > 0 && roundsLeft <= 1) {
+          if (lead > 0) {
+            // リード防衛：最終局は最小張り（有利時でも2倍負けで逆転されない上限に厳格制限）
+            if (isFinalRound) {
+              if (stats.ev <= 0.25) {
+                desired = 5;
+              } else {
+                const safeProtect = Math.max(5, Math.floor((lead - 1) / (2 * swingFactor)));
+                desired = Math.min(desired, safeProtect);
+              }
+            } else if (lead >= 35 && stats.ev < 0.35) {
+              // 残り2局で安全圏リードなら分散を抑える
+              desired = Math.min(desired, Math.max(5, Math.floor(lead * 0.25)));
+            }
+          } else if (deficit > 0) {
+            // 逆転計算：最終局は勝てば逆転する正確な額を算出
+            if (isFinalRound) {
+              if (dealerHand.strength <= 15) {
+                // 親1〜5の目：1倍勝ちで逆転する最小必要額（親がトップなら半額で逆転）
+                const exactCatchUp = Math.ceil((deficit + 1) / swingFactor / 5) * 5;
+                desired = Math.min(maxStake, Math.max(desired, exactCatchUp));
+              } else {
+                // 親6の目：シゴロ(2x)〜アラシ(3x)での逆転を狙う必要額
+                const miracleStake = Math.ceil((deficit + 1) / (2 * swingFactor) / 5) * 5;
+                desired = Math.min(maxStake, Math.max(10, miracleStake));
+              }
+            } else {
+              // 残り2局（オーラス前）：有利手ならエッジを強く押し、親4の目でも大差なら勝負張り
+              if (stats.ev > 0) {
+                desired = Math.min(maxStake, Math.max(desired * 1.25, deficit * 0.55));
+              } else if (deficit >= 40 && dealerHand.strength === 14) {
+                desired = Math.min(maxStake * 0.45, Math.ceil((deficit * 0.4) / 5) * 5);
+              }
+            }
+          }
+        }
+      }
+
+      return { type: 'setStake', payload: { amount: snap5(desired) } };
+    }
+
+    // === STRONG: 現行EV比率ベット + 最終局逆転ベット ===
     let desired = 10;
     if (dealerHand) {
       if (dealerHand.strength <= 0) {
-        // 親がヒフミ・ションベン・目なし：圧倒的有利なので最大張り（75%〜100%）
         desired = Math.round((maxStake * 0.85) / 5) * 5;
       } else if (dealerHand.strength === 11) {
-        // 親が1の目：引き分け以上が濃厚なため強気（60%〜75%）
         desired = Math.round((maxStake * 0.65) / 5) * 5;
       } else if (dealerHand.strength === 12) {
-        // 親が2の目：期待値プラス（40%〜50%）
         desired = Math.round((maxStake * 0.45) / 5) * 5;
       } else if (dealerHand.strength === 13) {
-        // 親が3の目：微有利〜互角（20%〜30%）
         desired = Math.round((maxStake * 0.25) / 5) * 5;
       } else if (isFinalRound && deficit > 15 && dealerHand.strength <= 15) {
-        // オーラスで逆転が必要な場面では4・5の目相手でも逆転に必要な額を勝負張り
         desired = Math.min(maxStake, Math.max(15, Math.ceil(deficit / 5) * 5));
       } else {
-        // 親が4の目以上（不利）：最小額の5点に絞って失点を最小化
         desired = 5;
       }
     }
-    const clamped = Math.max(5, Math.min(maxStake, desired));
-    return { type: 'setStake', payload: { amount: clamped } };
+    return { type: 'setStake', payload: { amount: snap5(desired) } };
   }
 
   return { type: 'roll' };

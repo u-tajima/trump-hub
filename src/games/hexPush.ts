@@ -1,4 +1,5 @@
-import type { HexPushRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, HexPushRules, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type HexPushCell = 0 | 1 | 2; // 0: empty, 1: P0 (white / bottom), 2: P1 (black / top)
 
@@ -557,53 +558,329 @@ function evaluateBoardPosition(
   return score;
 }
 
+function evaluateStrongestPosition(
+  board: Record<string, HexPushCell>,
+  myColor: 1 | 2,
+  myPushedOut: number,
+  oppPushedOut: number,
+  pushOutTarget: number
+): number {
+  if (myPushedOut >= pushOutTarget) return 100000;
+  if (oppPushedOut >= pushOutTarget) return -100000;
+
+  let score = (myPushedOut - oppPushedOut) * 260;
+
+  for (let i = 0; i < HEX_PUSH_CELLS.length; i++) {
+    const { q, r } = HEX_PUSH_CELLS[i];
+    const cell = board[hexKey(q, r)];
+    if (cell === 0) continue;
+
+    const dist = hexDistFromCenter(q, r);
+    // 強い中央支配
+    const centerVal =
+      dist === 0 ? 22 : dist === 1 ? 18 : dist === 2 ? 12 : dist === 3 ? 5 : -8;
+
+    let allies = 0;
+    for (let d = 0; d < 6; d++) {
+      const nq = q + HEX_PUSH_DIRS[d][0];
+      const nr = r + HEX_PUSH_DIRS[d][1];
+      if (isInHexBoard(nq, nr) && board[hexKey(nq, nr)] === cell) {
+        allies++;
+      }
+    }
+
+    // 中央結束力ボーナス
+    const cohesion = allies * (dist <= 2 ? 4.2 : 3.4);
+
+    // 外周・端の孤立ペナルティ
+    let edgePenalty = 0;
+    if (dist === 4) {
+      if (allies === 0) edgePenalty = -28;
+      else if (allies === 1) edgePenalty = -14;
+      else if (allies === 2) edgePenalty = -5;
+    } else if (dist === 3 && allies === 0) {
+      edgePenalty = -10;
+    }
+
+    const totalVal = centerVal + cohesion + edgePenalty;
+    if (cell === myColor) score += totalVal;
+    else score -= totalVal;
+  }
+
+  return score;
+}
+
+function quickMovePriority(move: HexPushMove, evalResult: EvaluatedHexPushMove): number {
+  if (evalResult.pushesOut) return 10000;
+  let score = move.marbles.length * 6;
+  if (evalResult.isSumito) {
+    let maxDist = 0;
+    for (const p of evalResult.pushedTo) {
+      const d = hexDistFromCenter(p.q, p.r);
+      if (d > maxDist) maxDist = d;
+    }
+    score += 200 + evalResult.pushedCount * 35 + maxDist * 25;
+  }
+  let deltaCenter = 0;
+  for (let i = 0; i < move.marbles.length; i++) {
+    const fromD = hexDistFromCenter(move.marbles[i].q, move.marbles[i].r);
+    const toD = hexDistFromCenter(evalResult.movedTo[i].q, evalResult.movedTo[i].r);
+    deltaCenter += fromD - toD;
+  }
+  score += deltaCenter * 10;
+  return score;
+}
+
 export function computeHexPushBotAction(
-  state: HexPushInternalState
+  state: HexPushInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
+  const opp = state.players[state.turnIndex === 0 ? 1 : 0];
+  const target = state.rules.pushOutTarget;
   const legal = generateHexPushLegalMoves(state.board, bot.color);
   if (legal.length === 0) return null;
 
-  let bestMove = legal[0].move;
-  let bestScore = -Infinity;
+  // 0. 全難易度共通: 勝ち確定の押し出しがあれば即選択
+  for (const { move, evalResult } of legal) {
+    if (evalResult.pushesOut && bot.pushedOut + 1 >= target) {
+      return {
+        type: 'move',
+        payload: {
+          marbles: move.marbles,
+          dirIndex: move.dirIndex,
+        },
+      };
+    }
+  }
+
+  // 1. normal: 1-ply（弱めのスミト評価）+ pickScoredMove ノイズ
+  if (difficulty === 'normal') {
+    const scored: { move: HexPushMove; score: number }[] = [];
+    for (const { move, evalResult } of legal) {
+      const withBoard = evaluateHexPushMove(state.board, move.marbles, move.dirIndex, bot.color, true);
+      if (!withBoard.valid || !withBoard.nextBoard) continue;
+
+      let score = evaluateBoardPosition(withBoard.nextBoard, bot.color);
+      if (evalResult.pushesOut) {
+        score += 140;
+      } else if (evalResult.isSumito) {
+        let maxOppDist = 0;
+        for (const p of evalResult.pushedTo) {
+          const d = hexDistFromCenter(p.q, p.r);
+          if (d > maxOppDist) maxOppDist = d;
+        }
+        score += 10 + evalResult.pushedCount * 4 + maxOppDist * 3;
+      }
+      score += move.marbles.length * 1.0;
+      scored.push({ move, score });
+    }
+
+    const bestMove =
+      pickScoredMove(scored, 'normal', {
+        normalTopK: Math.min(scored.length, 8),
+      }) ?? legal[0].move;
+    return {
+      type: 'move',
+      payload: {
+        marbles: bestMove.marbles,
+        dirIndex: bestMove.dirIndex,
+      },
+    };
+  }
+
+  // 2. strong: 1-ply + 上位14候補に対する相手の1-ply押し出し脅威チェック
+  if (difficulty === 'strong') {
+    const firstPass: {
+      move: HexPushMove;
+      score: number;
+      nextBoard: Record<string, HexPushCell>;
+    }[] = [];
+
+    for (const { move, evalResult } of legal) {
+      const withBoard = evaluateHexPushMove(state.board, move.marbles, move.dirIndex, bot.color, true);
+      if (!withBoard.valid || !withBoard.nextBoard) continue;
+
+      let score = evaluateBoardPosition(withBoard.nextBoard, bot.color);
+      if (evalResult.pushesOut) {
+        score += 180;
+      } else if (evalResult.isSumito) {
+        let maxOppDist = 0;
+        for (const p of evalResult.pushedTo) {
+          const d = hexDistFromCenter(p.q, p.r);
+          if (d > maxOppDist) maxOppDist = d;
+        }
+        score += 24 + evalResult.pushedCount * 8 + maxOppDist * 7;
+      }
+      score += move.marbles.length * 1.6;
+      firstPass.push({ move, score, nextBoard: withBoard.nextBoard });
+    }
+
+    firstPass.sort((a, b) => b.score - a.score);
+    const top14 = firstPass.slice(0, Math.min(14, firstPass.length));
+    const reScored: { move: HexPushMove; score: number }[] = [];
+
+    for (const cand of top14) {
+      const oppMoves = generateHexPushLegalMoves(cand.nextBoard, opp.color);
+      let oppPushOutCount = 0;
+      let oppEdgeSumito = false;
+      for (const om of oppMoves) {
+        if (om.evalResult.pushesOut) {
+          oppPushOutCount++;
+        } else if (om.evalResult.isSumito) {
+          for (const p of om.evalResult.pushedTo) {
+            if (hexDistFromCenter(p.q, p.r) === 4) {
+              oppEdgeSumito = true;
+              break;
+            }
+          }
+        }
+      }
+
+      let adjusted = cand.score;
+      if (oppPushOutCount > 0) {
+        if (opp.pushedOut + 1 >= target) {
+          adjusted -= 50000;
+        } else {
+          adjusted -= 175 + (oppPushOutCount - 1) * 20;
+        }
+      } else if (oppEdgeSumito) {
+        adjusted -= 18;
+      }
+
+      reScored.push({ move: cand.move, score: adjusted });
+    }
+
+    const bestMove =
+      pickScoredMove(reScored, 'strong', {
+        strongNoise: 2.5,
+        strongTopK: 2,
+      }) ?? legal[0].move;
+    return {
+      type: 'move',
+      payload: {
+        marbles: bestMove.marbles,
+        dirIndex: bestMove.dirIndex,
+      },
+    };
+  }
+
+  // 3. strongest: 2-ply アルファベータ（上位16自手 -> 上位12相手応手, ~95ms予算）
+  //    push-out diff * 260, 端孤立ペナルティ, 強い中央結束力評価
+  const deadline = performance.now() + 95;
+
+  const firstPass: {
+    move: HexPushMove;
+    preScore: number;
+    nextBoard: Record<string, HexPushCell>;
+    nextMyPushedOut: number;
+  }[] = [];
 
   for (const { move, evalResult } of legal) {
     const withBoard = evaluateHexPushMove(state.board, move.marbles, move.dirIndex, bot.color, true);
     if (!withBoard.valid || !withBoard.nextBoard) continue;
 
-    let score = evaluateBoardPosition(withBoard.nextBoard, bot.color);
-
-    // 場外押し出しは最優先
-    if (evalResult.pushesOut) {
-      score += bot.pushedOut + 1 >= state.rules.pushOutTarget ? 100000 : 180;
-    } else if (evalResult.isSumito) {
-      // 相手を端へ押し込むスミトを高評価
+    const nextMyPushedOut = bot.pushedOut + (evalResult.pushesOut ? 1 : 0);
+    let preScore = evaluateStrongestPosition(
+      withBoard.nextBoard,
+      bot.color,
+      nextMyPushedOut,
+      opp.pushedOut,
+      target
+    );
+    if (evalResult.isSumito && !evalResult.pushesOut) {
       let maxOppDist = 0;
       for (const p of evalResult.pushedTo) {
         const d = hexDistFromCenter(p.q, p.r);
         if (d > maxOppDist) maxOppDist = d;
       }
-      score += 24 + evalResult.pushedCount * 8 + maxOppDist * 7;
+      preScore += 14 + evalResult.pushedCount * 6 + maxOppDist * 5;
+    }
+    preScore += move.marbles.length * 1.4;
+
+    firstPass.push({
+      move,
+      preScore,
+      nextBoard: withBoard.nextBoard,
+      nextMyPushedOut,
+    });
+  }
+
+  firstPass.sort((a, b) => b.preScore - a.preScore);
+  const top16 = firstPass.slice(0, Math.min(16, firstPass.length));
+
+  let bestMoves: HexPushMove[] = [top16[0].move];
+  let bestScore = -Infinity;
+  let alpha = -Infinity;
+
+  for (let i = 0; i < top16.length; i++) {
+    if (i > 0 && performance.now() >= deadline) break;
+    const cand = top16[i];
+
+    const oppMoves = generateHexPushLegalMoves(cand.nextBoard, opp.color);
+    let minVal: number;
+
+    if (oppMoves.length === 0) {
+      minVal = cand.preScore;
+    } else {
+      const oppPrioritized = oppMoves
+        .map((om) => ({ om, prio: quickMovePriority(om.move, om.evalResult) }))
+        .sort((a, b) => b.prio - a.prio)
+        .slice(0, Math.min(12, oppMoves.length));
+
+      minVal = Infinity;
+      for (let j = 0; j < oppPrioritized.length; j++) {
+        if (j > 0 && performance.now() >= deadline) break;
+        const { move: oMove, evalResult: oEval } = oppPrioritized[j].om;
+
+        if (oEval.pushesOut && opp.pushedOut + 1 >= target) {
+          minVal = -100000;
+          break;
+        }
+
+        const replyBoardRes = evaluateHexPushMove(
+          cand.nextBoard,
+          oMove.marbles,
+          oMove.dirIndex,
+          opp.color,
+          true
+        );
+        if (!replyBoardRes.valid || !replyBoardRes.nextBoard) continue;
+
+        const nextOppPushed = opp.pushedOut + (oEval.pushesOut ? 1 : 0);
+        const val = evaluateStrongestPosition(
+          replyBoardRes.nextBoard,
+          bot.color,
+          cand.nextMyPushedOut,
+          nextOppPushed,
+          target
+        );
+
+        if (val < minVal) minVal = val;
+        if (minVal <= alpha) break;
+      }
+
+      if (minVal === Infinity) minVal = cand.preScore;
     }
 
-    // 複数玉でまとまって動く手をわずかに優遇
-    score += move.marbles.length * 1.6;
-
-    // わずかなランダム性で千日手を防ぐ
-    score += Math.random() * 2.5;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = move;
+    if (minVal > bestScore + 0.5) {
+      bestScore = minVal;
+      bestMoves = [cand.move];
+    } else if (minVal >= bestScore - 0.5) {
+      bestMoves.push(cand.move);
+    }
+    if (minVal > alpha) {
+      alpha = minVal;
     }
   }
 
+  const chosen = bestMoves[Math.floor(Math.random() * bestMoves.length)] ?? legal[0].move;
   return {
     type: 'move',
     payload: {
-      marbles: bestMove.marbles,
-      dirIndex: bestMove.dirIndex,
+      marbles: chosen.marbles,
+      dirIndex: chosen.dirIndex,
     },
   };
 }

@@ -1,4 +1,5 @@
-import type { PlayerInfo, ShogiRules } from '../types/game';
+import type { CpuDifficulty, PlayerInfo, ShogiRules } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type ShogiPieceType = 'K' | 'R' | 'B' | 'G' | 'S' | 'N' | 'L' | 'P';
 export type ShogiHandPieceType = Exclude<ShogiPieceType, 'K'>;
@@ -966,7 +967,8 @@ function evaluatePosition(
   board: (ShogiPiece | null)[][],
   hand1: ShogiHand,
   hand2: ShogiHand,
-  botSide: 1 | 2
+  botSide: 1 | 2,
+  enhanced = false
 ): number {
   let score = 0;
   let k1r = -1;
@@ -978,10 +980,6 @@ function evaluatePosition(
     for (let c = 0; c < 9; c++) {
       const p = board[r][c];
       if (!p) continue;
-      const sign = p.owner === botSide ? 1 : -1;
-      const val = p.promoted ? PROMOTED_VALUE[p.type] : BOARD_VALUE[p.type];
-      let posBonus = 0;
-
       if (p.type === 'K') {
         if (p.owner === 1) {
           k1r = r;
@@ -990,10 +988,23 @@ function evaluatePosition(
           k2r = r;
           k2c = c;
         }
+      }
+    }
+  }
+
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const p = board[r][c];
+      if (!p) continue;
+      const sign = p.owner === botSide ? 1 : -1;
+      const val = p.promoted ? PROMOTED_VALUE[p.type] : BOARD_VALUE[p.type];
+      let posBonus = 0;
+
+      if (p.type === 'K') {
         // King prefers staying on home 2 ranks and away from center file 4
         const homeDist = p.owner === 1 ? 8 - r : r;
-        posBonus = homeDist <= 1 ? 35 : -homeDist * 18;
-        if (c <= 2 || c >= 6) posBonus += 25;
+        posBonus = homeDist <= 1 ? (enhanced ? 45 : 35) : -homeDist * (enhanced ? 26 : 18);
+        if (c <= 2 || c >= 6) posBonus += enhanced ? 35 : 25;
       } else {
         // Advancement toward enemy camp
         const progress = p.owner === 1 ? 8 - r : r;
@@ -1001,6 +1012,17 @@ function evaluatePosition(
         // Central control bonus
         const centerDist = Math.abs(4 - c);
         posBonus += (4 - centerDist) * 4;
+
+        if (enhanced && p.promoted && (p.type === 'R' || p.type === 'B')) {
+          // Stronger promoted rook (Dragon) / promoted bishop (Horse) bonus
+          posBonus += p.type === 'R' ? 95 : 80;
+          const ekR = p.owner === 1 ? k2r : k1r;
+          const ekC = p.owner === 1 ? k2c : k1c;
+          if (ekR !== -1) {
+            const distToEnemyKing = Math.max(Math.abs(r - ekR), Math.abs(c - ekC));
+            posBonus += Math.max(0, 6 - distToEnemyKing) * (p.type === 'R' ? 14 : 11);
+          }
+        }
       }
 
       score += sign * (val + posBonus);
@@ -1014,10 +1036,13 @@ function evaluatePosition(
     score += (botSide === 2 ? 1 : -1) * hand2[pt] * v;
   }
 
-  // King safety: friendly gold/silver guards adjacent to king
+  // King safety: friendly gold/silver guards adjacent to king (+ threat penalty in enhanced mode)
   const evalKingSafety = (kr: number, kc: number, owner: 1 | 2) => {
     if (kr === -1) return 0;
     let guards = 0;
+    let enemyPressure = 0;
+    const guardWeight = enhanced ? 44 : 32;
+
     for (let dr = -1; dr <= 1; dr++) {
       for (let dc = -1; dc <= 1; dc++) {
         if (dr === 0 && dc === 0) continue;
@@ -1025,12 +1050,40 @@ function evaluatePosition(
         const nc = kc + dc;
         if (!inBounds(nr, nc)) continue;
         const p = board[nr][nc];
-        if (p && p.owner === owner && (p.type === 'G' || p.type === 'S' || p.promoted)) {
-          guards += 1;
+        if (!p) continue;
+        if (p.owner === owner) {
+          if (p.type === 'G' || p.type === 'S' || p.promoted) {
+            guards += 1;
+          } else if (enhanced && p.type === 'P' && dr === (owner === 1 ? -1 : 1)) {
+            guards += 0.45;
+          }
+        } else if (enhanced) {
+          enemyPressure += p.promoted || p.type === 'R' || p.type === 'B' || p.type === 'G' ? 52 : 30;
         }
       }
     }
-    return guards * 32;
+
+    if (enhanced) {
+      // Check ring at Chebyshev distance 2 for major enemy attackers
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          if (Math.abs(dr) <= 1 && Math.abs(dc) <= 1) continue;
+          const nr = kr + dr;
+          const nc = kc + dc;
+          if (!inBounds(nr, nc)) continue;
+          const p = board[nr][nc];
+          if (p && p.owner !== owner) {
+            if (p.promoted || p.type === 'R' || p.type === 'B') {
+              enemyPressure += 22;
+            } else if (p.type === 'G' || p.type === 'S') {
+              enemyPressure += 12;
+            }
+          }
+        }
+      }
+    }
+
+    return guards * guardWeight - enemyPressure;
   };
 
   score += (botSide === 1 ? 1 : -1) * evalKingSafety(k1r, k1c, 1);
@@ -1038,8 +1091,8 @@ function evaluatePosition(
 
   // Check bonus / penalty
   const oppSide: 1 | 2 = botSide === 1 ? 2 : 1;
-  if (isKingInCheck(board, oppSide)) score += 45;
-  if (isKingInCheck(board, botSide)) score -= 50;
+  if (isKingInCheck(board, oppSide)) score += enhanced ? 55 : 45;
+  if (isKingInCheck(board, botSide)) score -= enhanced ? 65 : 50;
 
   return score;
 }
@@ -1190,8 +1243,199 @@ function undoMoveInPlace(
   }
 }
 
+function getShogiNow(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function formatShogiBotAction(move: ShogiMove): { type: string; payload?: unknown } {
+  if (move.kind === 'move') {
+    return {
+      type: 'move',
+      payload: {
+        fromRow: move.fromRow,
+        fromCol: move.fromCol,
+        toRow: move.toRow,
+        toCol: move.toCol,
+        promote: move.promote,
+      },
+    };
+  }
+  return {
+    type: 'drop',
+    payload: {
+      pieceType: move.pieceType,
+      toRow: move.toRow,
+      toCol: move.toCol,
+    },
+  };
+}
+
+function generateCaptureMovesOnly(
+  board: (ShogiPiece | null)[][],
+  side: 1 | 2
+): ShogiMove[] {
+  const scoredCaps: { move: ShogiMove; order: number }[] = [];
+
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const piece = board[r][c];
+      if (!piece || piece.owner !== side) continue;
+      const targets = getPieceTargetSquares(board, r, c, piece);
+      for (const [nr, nc] of targets) {
+        const captured = board[nr][nc];
+        if (!captured) continue;
+
+        board[nr][nc] = piece;
+        board[r][c] = null;
+        const selfCheck = isKingInCheck(board, side);
+        board[r][c] = piece;
+        board[nr][nc] = captured;
+        if (selfCheck) continue;
+
+        const canPromo =
+          canPiecePromote(piece) && (inPromoZone(side, r) || inPromoZone(side, nr));
+        const forcedPromo = !piece.promoted && mustPromote(piece.type, side, nr);
+        const promote = forcedPromo || canPromo;
+
+        const capVal = captured.promoted ? PROMOTED_VALUE[captured.type] : BOARD_VALUE[captured.type];
+        const attVal =
+          piece.type === 'K'
+            ? 200
+            : piece.promoted
+              ? PROMOTED_VALUE[piece.type]
+              : BOARD_VALUE[piece.type];
+
+        scoredCaps.push({
+          move: { kind: 'move', fromRow: r, fromCol: c, toRow: nr, toCol: nc, promote },
+          order: capVal * 10 - attVal + (promote ? 200 : 0),
+        });
+      }
+    }
+  }
+
+  scoredCaps.sort((a, b) => b.order - a.order);
+  return scoredCaps.map((x) => x.move);
+}
+
+interface ShogiSearchCtx {
+  deadline: number;
+  aborted: boolean;
+}
+
+function shogiQuiescence(
+  board: (ShogiPiece | null)[][],
+  hand1: ShogiHand,
+  hand2: ShogiHand,
+  side: 1 | 2,
+  alpha: number,
+  beta: number,
+  ctx: ShogiSearchCtx
+): number {
+  if (ctx.aborted || getShogiNow() >= ctx.deadline) {
+    ctx.aborted = true;
+    return evaluatePosition(board, hand1, hand2, side, true);
+  }
+
+  const standPat = evaluatePosition(board, hand1, hand2, side, true);
+  if (standPat >= beta) return beta;
+  let localAlpha = Math.max(alpha, standPat);
+
+  const captures = generateCaptureMovesOnly(board, side);
+  const capLimit = Math.min(captures.length, 8);
+  const myHand = side === 1 ? hand1 : hand2;
+  const oppSide: 1 | 2 = side === 1 ? 2 : 1;
+
+  for (let i = 0; i < capLimit; i++) {
+    if (getShogiNow() >= ctx.deadline) {
+      ctx.aborted = true;
+      break;
+    }
+    const move = captures[i];
+    const undo = applyMoveInPlace(board, myHand, side, move);
+    const val = -evaluatePosition(board, hand1, hand2, oppSide, true);
+    undoMoveInPlace(board, myHand, side, move, undo);
+
+    if (val >= beta) return beta;
+    if (val > localAlpha) localAlpha = val;
+  }
+
+  return localAlpha;
+}
+
+function shogiNegamax(
+  board: (ShogiPiece | null)[][],
+  hand1: ShogiHand,
+  hand2: ShogiHand,
+  side: 1 | 2,
+  depth: number,
+  ply: number,
+  alpha: number,
+  beta: number,
+  ctx: ShogiSearchCtx
+): number {
+  if (ctx.aborted || getShogiNow() >= ctx.deadline) {
+    ctx.aborted = true;
+    return evaluatePosition(board, hand1, hand2, side, true);
+  }
+
+  if (depth <= 0) {
+    return shogiQuiescence(board, hand1, hand2, side, alpha, beta, ctx);
+  }
+
+  const oppSide: 1 | 2 = side === 1 ? 2 : 1;
+  const myHand = side === 1 ? hand1 : hand2;
+  const oppHand = side === 1 ? hand2 : hand1;
+
+  const moves = generateLegalMovesInternal(board, myHand, oppHand, side, false);
+  if (moves.length === 0) {
+    return -1000000 + ply * 1000;
+  }
+
+  const oppKing = findKing(board, oppSide);
+  const myKing = findKing(board, side);
+  moves.sort(
+    (a, b) =>
+      scoreMoveForOrdering(board, b, side, oppKing, myKing) -
+      scoreMoveForOrdering(board, a, side, oppKing, myKing)
+  );
+
+  // Branching: ply 1 -> 18, ply 2+ -> 12
+  const branchLimit = Math.min(moves.length, ply <= 1 ? 18 : 12);
+  let best = -Infinity;
+  let localAlpha = alpha;
+
+  for (let i = 0; i < branchLimit; i++) {
+    if (getShogiNow() >= ctx.deadline) {
+      ctx.aborted = true;
+      break;
+    }
+    const move = moves[i];
+    const undo = applyMoveInPlace(board, myHand, side, move);
+    const val = -shogiNegamax(
+      board,
+      hand1,
+      hand2,
+      oppSide,
+      depth - 1,
+      ply + 1,
+      -beta,
+      -localAlpha,
+      ctx
+    );
+    undoMoveInPlace(board, myHand, side, move, undo);
+
+    if (ctx.aborted) break;
+    if (val > best) best = val;
+    if (val > localAlpha) localAlpha = val;
+    if (localAlpha >= beta) break;
+  }
+
+  return best === -Infinity ? evaluatePosition(board, hand1, hand2, side, true) : best;
+}
+
 export function computeShogiBotAction(
-  state: ShogiInternalState
+  state: ShogiInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const botPlayer = state.players[state.turnIndex];
@@ -1202,6 +1446,7 @@ export function computeShogiBotAction(
 
   const legalMoves = getShogiLegalMoves(state, botSide);
   if (legalMoves.length === 0) return null;
+  if (legalMoves.length === 1) return formatShogiBotAction(legalMoves[0]);
 
   const board = cloneBoard(state.board);
   const hand1 = cloneHand(state.players[0].hand);
@@ -1224,27 +1469,11 @@ export function computeShogiBotAction(
     keyCounts.set(entry.key, (keyCounts.get(entry.key) ?? 0) + 1);
   }
 
-  const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const TIME_BUDGET_MS = 45;
-
-  let bestMove = legalMoves[0];
-  let bestScore = -Infinity;
-  let alpha = -Infinity;
-
-  // Cap root branching if huge number of drops exist
-  const rootLimit = Math.min(legalMoves.length, 55);
-
-  for (let i = 0; i < rootLimit; i++) {
-    const move = legalMoves[i];
-    const undo = applyMoveInPlace(board, botHand, botSide, move);
-
-    let score: number;
-    const oppInCheck = isKingInCheck(board, oppSide);
+  const checkRepetitionAtRoot = (
+    oppInCheck: boolean
+  ): { terminalScore?: number; repPenalty: number } => {
     const nextKey = encodePositionKey(board, hand1, hand2, oppIndex);
     const prevCount = keyCounts.get(nextKey) ?? 0;
-
-    // Check repetition
-    let repPenalty = 0;
     if (state.rules.sennichiteRule && prevCount >= 3) {
       const simHistory = [
         ...state.positionHistory,
@@ -1252,105 +1481,237 @@ export function computeShogiBotAction(
       ];
       const rep = detectSennichite(simHistory);
       if (rep.kind === 'perpetualCheck') {
-        score = rep.loserSide === botSide ? -900000 : 900000;
-        undoMoveInPlace(board, botHand, botSide, move, undo);
-        if (score > bestScore) {
-          bestScore = score;
-          bestMove = move;
-          alpha = Math.max(alpha, score);
-        }
-        continue;
-      } else if (rep.kind === 'sennichite') {
-        score = -40; // slightly prefer non-draw unless losing
-        undoMoveInPlace(board, botHand, botSide, move, undo);
-        if (score > bestScore) {
-          bestScore = score;
-          bestMove = move;
-          alpha = Math.max(alpha, score);
-        }
-        continue;
+        return { terminalScore: rep.loserSide === botSide ? -900000 : 900000, repPenalty: 0 };
+      }
+      if (rep.kind === 'sennichite') {
+        return { terminalScore: -40, repPenalty: 0 };
       }
     } else if (prevCount >= 1) {
-      repPenalty = -25 * prevCount;
+      return { repPenalty: -25 * prevCount };
     }
+    return { repPenalty: 0 };
+  };
 
-    // Generate opponent replies (ply 2)
-    const oppMoves = generateLegalMovesInternal(
-      board,
-      oppHand,
-      botHand,
-      oppSide,
-      false // skip uchifuzume at ply-2 for speed
-    );
+  // --- normal: 浅い1手読み＋簡易取り返しチェック (rootLimit=22, noise ~45) ---
+  if (difficulty === 'normal') {
+    const rootLimit = Math.min(legalMoves.length, 22);
+    const scored: { move: ShogiMove; score: number }[] = [];
 
-    if (oppMoves.length === 0) {
-      // Immediate checkmate!
+    for (let i = 0; i < rootLimit; i++) {
+      const move = legalMoves[i];
+      const undo = applyMoveInPlace(board, botHand, botSide, move);
+      const oppInCheck = isKingInCheck(board, oppSide);
+      const rep = checkRepetitionAtRoot(oppInCheck);
+
+      if (rep.terminalScore !== undefined) {
+        undoMoveInPlace(board, botHand, botSide, move, undo);
+        scored.push({ move, score: rep.terminalScore });
+        continue;
+      }
+
+      if (!hasAnyLegalResponse(board, oppHand, oppSide)) {
+        undoMoveInPlace(board, botHand, botSide, move, undo);
+        return formatShogiBotAction(move);
+      }
+
+      let evalScore = evaluatePosition(board, hand1, hand2, botSide, false);
+
+      // 簡易的な相手の取り返しチェック（最大4手の捕獲のみ確認）
+      const oppCaps = generateCaptureMovesOnly(board, oppSide);
+      const capCheckLimit = Math.min(oppCaps.length, 4);
+      let worstAfterCap = evalScore;
+      for (let j = 0; j < capCheckLimit; j++) {
+        const cap = oppCaps[j];
+        const undo2 = applyMoveInPlace(board, oppHand, oppSide, cap);
+        const afterCap = evaluatePosition(board, hand1, hand2, botSide, false);
+        undoMoveInPlace(board, oppHand, oppSide, cap, undo2);
+        if (afterCap < worstAfterCap) worstAfterCap = afterCap;
+      }
+      // 取り返しリスクをやや緩めに反映してカジュアルな強さに
+      evalScore = evalScore * 0.35 + worstAfterCap * 0.65 + rep.repPenalty;
+
       undoMoveInPlace(board, botHand, botSide, move, undo);
-      return move.kind === 'move'
-        ? { type: 'move', payload: { fromRow: move.fromRow, fromCol: move.fromCol, toRow: move.toRow, toCol: move.toCol, promote: move.promote } }
-        : { type: 'drop', payload: { pieceType: move.pieceType, toRow: move.toRow, toCol: move.toCol } };
+      scored.push({ move, score: evalScore });
     }
 
-    // Order opponent replies (captures/promotions first) for quick beta cutoff
-    const replyBotKing = findKing(board, botSide);
-    const replyOppKing = findKing(board, oppSide);
-    oppMoves.sort(
-      (a, b) =>
-        scoreMoveForOrdering(board, b, oppSide, replyBotKing, replyOppKing) -
-        scoreMoveForOrdering(board, a, oppSide, replyBotKing, replyOppKing)
-    );
-    const replyLimit = Math.min(oppMoves.length, 32);
+    const chosen = pickScoredMove(scored, 'normal', { normalNoise: 45, normalTopK: 5 });
+    return formatShogiBotAction(chosen ?? legalMoves[0]);
+  }
 
-    let minScore = Infinity;
-    for (let j = 0; j < replyLimit; j++) {
-      const reply = oppMoves[j];
-      const undo2 = applyMoveInPlace(board, oppHand, oppSide, reply);
-      const evalScore = evaluatePosition(board, hand1, hand2, botSide);
-      undoMoveInPlace(board, oppHand, oppSide, reply, undo2);
+  // --- strong: 従来の深さ2 Alpha-Beta (TIME_BUDGET_MS = 60, rootLimit = 55, replyLimit = 32) ---
+  if (difficulty === 'strong') {
+    const startTime = getShogiNow();
+    const TIME_BUDGET_MS = 60;
 
-      if (evalScore < minScore) {
-        minScore = evalScore;
+    let bestMove = legalMoves[0];
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
+
+    const rootLimit = Math.min(legalMoves.length, 55);
+
+    for (let i = 0; i < rootLimit; i++) {
+      const move = legalMoves[i];
+      const undo = applyMoveInPlace(board, botHand, botSide, move);
+
+      const oppInCheck = isKingInCheck(board, oppSide);
+      const rep = checkRepetitionAtRoot(oppInCheck);
+      if (rep.terminalScore !== undefined) {
+        const score = rep.terminalScore;
+        undoMoveInPlace(board, botHand, botSide, move, undo);
+        if (score > bestScore) {
+          bestScore = score;
+          bestMove = move;
+          alpha = Math.max(alpha, score);
+        }
+        continue;
       }
-      if (minScore <= alpha) {
-        break; // Alpha-beta cutoff
+
+      const oppMoves = generateLegalMovesInternal(board, oppHand, botHand, oppSide, false);
+      if (oppMoves.length === 0) {
+        undoMoveInPlace(board, botHand, botSide, move, undo);
+        return formatShogiBotAction(move);
+      }
+
+      const replyBotKing = findKing(board, botSide);
+      const replyOppKing = findKing(board, oppSide);
+      oppMoves.sort(
+        (a, b) =>
+          scoreMoveForOrdering(board, b, oppSide, replyBotKing, replyOppKing) -
+          scoreMoveForOrdering(board, a, oppSide, replyBotKing, replyOppKing)
+      );
+      const replyLimit = Math.min(oppMoves.length, 32);
+
+      let minScore = Infinity;
+      for (let j = 0; j < replyLimit; j++) {
+        const reply = oppMoves[j];
+        const undo2 = applyMoveInPlace(board, oppHand, oppSide, reply);
+        const evalScore = evaluatePosition(board, hand1, hand2, botSide, false);
+        undoMoveInPlace(board, oppHand, oppSide, reply, undo2);
+
+        if (evalScore < minScore) {
+          minScore = evalScore;
+        }
+        if (minScore <= alpha) {
+          break;
+        }
+      }
+
+      const score = minScore + rep.repPenalty + (Math.random() * 6 - 3);
+      undoMoveInPlace(board, botHand, botSide, move, undo);
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = move;
+        alpha = Math.max(alpha, score);
+      }
+
+      if (i >= 10 && getShogiNow() - startTime > TIME_BUDGET_MS) {
+        break;
       }
     }
 
-    score = minScore + repPenalty + (Math.random() * 6 - 3);
+    return formatShogiBotAction(bestMove);
+  }
+
+  // --- strongest: 再帰 Negamax Alpha-Beta (深さ2 -> 3, 125ms, 分岐 32->18->12) + 1手静止探索 + 玉堅さ・龍馬強化 ---
+  const startTime = getShogiNow();
+  const TIME_BUDGET_MS = 125;
+  const deadline = startTime + TIME_BUDGET_MS;
+
+  const rootLimit = Math.min(legalMoves.length, 32);
+  const rootMoves = legalMoves.slice(0, rootLimit);
+
+  // 即詰みチェック（1手詰みは即決）
+  for (const move of rootMoves) {
+    const undo = applyMoveInPlace(board, botHand, botSide, move);
+    const isMate = !hasAnyLegalResponse(board, oppHand, oppSide);
     undoMoveInPlace(board, botHand, botSide, move, undo);
+    if (isMate) {
+      return formatShogiBotAction(move);
+    }
+  }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = move;
-      alpha = Math.max(alpha, score);
+  let bestMove = rootMoves[0];
+  let bestScore = -Infinity;
+
+  // 反復深化（深さ2でPVを確定させてから深さ3を探索し、時間切れ時も安全に最善手を返す）
+  for (const totalDepth of [2, 3]) {
+    if (getShogiNow() >= deadline) break;
+
+    const ctx: ShogiSearchCtx = { deadline, aborted: false };
+    let iterBestMove = bestMove;
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    let completedAny = false;
+
+    for (let i = 0; i < rootMoves.length; i++) {
+      if (getShogiNow() >= deadline) {
+        ctx.aborted = true;
+        break;
+      }
+      const move = rootMoves[i];
+      const undo = applyMoveInPlace(board, botHand, botSide, move);
+      const oppInCheck = isKingInCheck(board, oppSide);
+      const rep = checkRepetitionAtRoot(oppInCheck);
+
+      let score: number;
+      if (rep.terminalScore !== undefined) {
+        score = rep.terminalScore;
+      } else {
+        const searchVal = -shogiNegamax(
+          board,
+          hand1,
+          hand2,
+          oppSide,
+          totalDepth - 1,
+          1,
+          -Infinity,
+          -alpha,
+          ctx
+        );
+        score = searchVal + rep.repPenalty;
+      }
+
+      undoMoveInPlace(board, botHand, botSide, move, undo);
+
+      if (ctx.aborted) break;
+      completedAny = true;
+
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBestMove = move;
+      }
+      if (score > alpha) {
+        alpha = score;
+      }
+      if (score >= 900000) break;
     }
 
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (i >= 10 && now - startTime > TIME_BUDGET_MS) {
+    if (!ctx.aborted && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      // PVムーブを先頭に移動して次イテレーションの枝刈りを高速化
+      const pvIdx = rootMoves.indexOf(bestMove);
+      if (pvIdx > 0) {
+        rootMoves.splice(pvIdx, 1);
+        rootMoves.unshift(bestMove);
+      }
+      if (bestScore >= 900000) break;
+    } else if (totalDepth === 2 && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      break;
+    } else if (totalDepth === 3 && completedAny && iterBestScore > bestScore + 80) {
+      // 深さ3の途中で時間切れでも、完全に読み切った手が明確に優れていれば採用
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      break;
+    } else {
       break;
     }
   }
 
-  if (bestMove.kind === 'move') {
-    return {
-      type: 'move',
-      payload: {
-        fromRow: bestMove.fromRow,
-        fromCol: bestMove.fromCol,
-        toRow: bestMove.toRow,
-        toCol: bestMove.toCol,
-        promote: bestMove.promote,
-      },
-    };
-  }
-  return {
-    type: 'drop',
-    payload: {
-      pieceType: bestMove.pieceType,
-      toRow: bestMove.toRow,
-      toCol: bestMove.toCol,
-    },
-  };
+  return formatShogiBotAction(bestMove);
 }
 
 export function sanitizeShogiState(

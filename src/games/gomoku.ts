@@ -1,4 +1,5 @@
-import type { GomokuRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, GomokuRules, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type GomokuCell = 0 | 1 | 2; // 0: empty, 1: black, 2: white
 
@@ -413,22 +414,136 @@ function evaluateGomokuBoardStatic(
   return score;
 }
 
+interface GomokuSearchCtx {
+  deadline: number;
+  aborted: boolean;
+}
+
+function findImmediateWinCells(
+  board: GomokuCell[][],
+  stone: 1 | 2,
+  allowOverline: boolean,
+  aroundRow: number,
+  aroundCol: number
+): { row: number; col: number }[] {
+  const n = board.length;
+  const wins: { row: number; col: number }[] = [];
+  const seen = new Set<number>();
+
+  for (const [dr, dc] of AXES) {
+    for (let d = -4; d <= 4; d++) {
+      const r = aroundRow + dr * d;
+      const c = aroundCol + dc * d;
+      if (r < 0 || r >= n || c < 0 || c >= n || board[r][c] !== 0) continue;
+      const key = r * n + c;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      board[r][c] = stone;
+      const isWin = checkWin(board, r, c, stone, allowOverline) !== null;
+      board[r][c] = 0;
+      if (isWin) {
+        wins.push({ row: r, col: c });
+        if (wins.length >= 2) return wins;
+      }
+    }
+  }
+  return wins;
+}
+
+function findGomokuVcfMove(
+  board: GomokuCell[][],
+  attacker: 1 | 2,
+  defender: 1 | 2,
+  allowOverline: boolean,
+  depth: number,
+  deadline: number
+): { row: number; col: number } | null {
+  if (depth <= 0 || Date.now() >= deadline) return null;
+
+  const cands = generateGomokuCandidates(board, attacker, defender, allowOverline, 12);
+  if (cands.length === 0) return null;
+
+  // Immediate win
+  const win = cands.find((c) => c.atk >= 1000000);
+  if (win) return { row: win.row, col: win.col };
+
+  // If defender already has an immediate 5-in-a-row threat, VCF fails
+  if (cands.some((c) => c.def >= 1000000)) return null;
+
+  // Unstoppable four (open 4 or double 4)
+  const unstoppable = cands.find((c) => c.atk >= 110000);
+  if (unstoppable) return { row: unstoppable.row, col: unstoppable.col };
+
+  if (depth <= 1) return null;
+
+  // Try forcing half-fours (single 4 threat forcing defender's reply)
+  const forcingMoves = cands.filter((c) => c.atk >= 15000).slice(0, 4);
+  for (const cand of forcingMoves) {
+    if (Date.now() >= deadline) break;
+
+    board[cand.row][cand.col] = attacker;
+    const winCells = findImmediateWinCells(board, attacker, allowOverline, cand.row, cand.col);
+
+    if (winCells.length >= 2) {
+      board[cand.row][cand.col] = 0;
+      return { row: cand.row, col: cand.col };
+    }
+
+    if (winCells.length === 1) {
+      const block = winCells[0];
+      board[block.row][block.col] = defender;
+      const defInstantWin = checkWin(board, block.row, block.col, defender, allowOverline) !== null;
+      let vcfFound = false;
+      if (!defInstantWin) {
+        const nextVcf = findGomokuVcfMove(board, attacker, defender, allowOverline, depth - 1, deadline);
+        vcfFound = nextVcf !== null;
+      }
+      board[block.row][block.col] = 0;
+      if (vcfFound) {
+        board[cand.row][cand.col] = 0;
+        return { row: cand.row, col: cand.col };
+      }
+    }
+
+    board[cand.row][cand.col] = 0;
+  }
+
+  return null;
+}
+
 function gomokuMinimax(
   board: GomokuCell[][],
   depth: number,
+  ply: number,
   alpha: number,
   beta: number,
   currentStone: 1 | 2,
   botStone: 1 | 2,
-  allowOverline: boolean
+  allowOverline: boolean,
+  branchLimits: readonly number[],
+  ctx?: GomokuSearchCtx
 ): number {
+  if (ctx) {
+    if (ctx.aborted || Date.now() >= ctx.deadline) {
+      ctx.aborted = true;
+      return evaluateGomokuBoardStatic(board, botStone, allowOverline);
+    }
+  }
+
   const oppStone: 1 | 2 = currentStone === 1 ? 2 : 1;
-  const candidates = generateGomokuCandidates(board, currentStone, oppStone, allowOverline, 7);
+  const maxCands = branchLimits[Math.min(ply, branchLimits.length - 1)];
+  let candidates = generateGomokuCandidates(board, currentStone, oppStone, allowOverline, maxCands);
   if (candidates.length === 0) return 0;
 
   // 即5連がある場合
-  if (candidates[0].atk >= 1000000) {
+  if (candidates.some((c) => c.atk >= 1000000)) {
     return currentStone === botStone ? 1000000 + depth * 10000 : -(1000000 + depth * 10000);
+  }
+
+  // 相手に即5連の脅威がある場合は阻止手に絞る（強制応手）
+  const mustBlocks = candidates.filter((c) => c.def >= 1000000);
+  if (mustBlocks.length > 0) {
+    candidates = mustBlocks;
   }
 
   if (depth <= 0) {
@@ -440,28 +555,53 @@ function gomokuMinimax(
     let best = -Infinity;
     for (const cand of candidates) {
       board[cand.row][cand.col] = currentStone;
-      const val = gomokuMinimax(board, depth - 1, alpha, beta, oppStone, botStone, allowOverline);
+      const val = gomokuMinimax(
+        board,
+        depth - 1,
+        ply + 1,
+        alpha,
+        beta,
+        oppStone,
+        botStone,
+        allowOverline,
+        branchLimits,
+        ctx
+      );
       board[cand.row][cand.col] = 0;
       if (val > best) best = val;
       if (best > alpha) alpha = best;
-      if (beta <= alpha) break;
+      if (beta <= alpha || ctx?.aborted) break;
     }
     return best;
   } else {
     let best = Infinity;
     for (const cand of candidates) {
       board[cand.row][cand.col] = currentStone;
-      const val = gomokuMinimax(board, depth - 1, alpha, beta, oppStone, botStone, allowOverline);
+      const val = gomokuMinimax(
+        board,
+        depth - 1,
+        ply + 1,
+        alpha,
+        beta,
+        oppStone,
+        botStone,
+        allowOverline,
+        branchLimits,
+        ctx
+      );
       board[cand.row][cand.col] = 0;
       if (val < best) best = val;
       if (best < beta) beta = best;
-      if (beta <= alpha) break;
+      if (beta <= alpha || ctx?.aborted) break;
     }
     return best;
   }
 }
 
-export function computeGomokuBotAction(state: GomokuInternalState): { type: string; payload?: unknown } | null {
+export function computeGomokuBotAction(
+  state: GomokuInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
   const bot = state.players[state.turnIndex];
   const oppStone: 1 | 2 = bot.stone === 1 ? 2 : 1;
   const allowOverline = state.rules.allowOverline;
@@ -473,16 +613,30 @@ export function computeGomokuBotAction(state: GomokuInternalState): { type: stri
     return { type: 'place', payload: { row: candidates[0].row, col: candidates[0].col } };
   }
 
-  // 1. 自分の即5連勝ち
+  // 1. 自分の即5連勝ち（全難易度共通）
   const winMove = candidates.find((c) => c.atk >= 1000000);
   if (winMove) {
     return { type: 'place', payload: { row: winMove.row, col: winMove.col } };
   }
 
-  // 2. 相手の即5連を必ず阻止
+  // 2. 相手の即5連を必ず阻止（全難易度共通）
   const blockWinMove = candidates.find((c) => c.def >= 1000000);
   if (blockWinMove) {
     return { type: 'place', payload: { row: blockWinMove.row, col: blockWinMove.col } };
+  }
+
+  // --- normal: 深いフォーク検知を省き、1手読み候補評価＋ノイズでカジュアルに打つ ---
+  if (difficulty === 'normal') {
+    const scored = candidates.map((c) => ({
+      move: { row: c.row, col: c.col },
+      score: c.priority,
+    }));
+    const spread = Math.max(1, scored[0].score - scored[scored.length - 1].score);
+    const chosen = pickScoredMove(scored, 'normal', {
+      normalNoise: Math.min(4500, Math.max(400, spread * 0.32)),
+      normalTopK: 5,
+    });
+    return chosen ? { type: 'place', payload: chosen } : null;
   }
 
   // 3. 自分が活四・四四・四三の必勝形を作れるなら即実行
@@ -491,27 +645,127 @@ export function computeGomokuBotAction(state: GomokuInternalState): { type: stri
     return { type: 'place', payload: { row: unstoppableAtk.row, col: unstoppableAtk.col } };
   }
 
+  // --- strongest: 連続四（VCF）必勝探索を相手のフォーク阻止より先にチェック ---
+  const searchStart = Date.now();
+  if (difficulty === 'strongest') {
+    const vcfMove = findGomokuVcfMove(sim, bot.stone, oppStone, allowOverline, 4, searchStart + 22);
+    if (vcfMove) {
+      return { type: 'place', payload: vcfMove };
+    }
+  }
+
   // 4. 相手が活四・四三・三三の必勝形を作る手を最優先で阻止
   const blockFork = candidates.find((c) => c.def >= 60000);
   if (blockFork) {
     return { type: 'place', payload: { row: blockFork.row, col: blockFork.col } };
   }
 
-  // 5. 深さ3のAlpha-Beta探索で最善手を選択
-  let bestMove = { row: candidates[0].row, col: candidates[0].col };
-  let bestScore = -Infinity;
-  let alpha = -Infinity;
+  // --- strong: 深さ3のAlpha-Beta探索 (root 10, inner 7) ---
+  if (difficulty === 'strong') {
+    const strongBranches = [7] as const;
+    let bestMove = { row: candidates[0].row, col: candidates[0].col };
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
 
-  for (const cand of candidates) {
-    sim[cand.row][cand.col] = bot.stone;
-    const lookahead = gomokuMinimax(sim, 2, alpha, Infinity, oppStone, bot.stone, allowOverline);
-    sim[cand.row][cand.col] = 0;
-    const total = lookahead + cand.priority * 0.15;
-    if (total > bestScore) {
-      bestScore = total;
-      bestMove = { row: cand.row, col: cand.col };
+    for (const cand of candidates) {
+      sim[cand.row][cand.col] = bot.stone;
+      const lookahead = gomokuMinimax(
+        sim,
+        2,
+        0,
+        alpha,
+        Infinity,
+        oppStone,
+        bot.stone,
+        allowOverline,
+        strongBranches
+      );
+      sim[cand.row][cand.col] = 0;
+      const total = lookahead + cand.priority * 0.15;
+      if (total > bestScore) {
+        bestScore = total;
+        bestMove = { row: cand.row, col: cand.col };
+      }
+      if (total > alpha) alpha = total;
     }
-    if (total > alpha) alpha = total;
+
+    return { type: 'place', payload: bestMove };
+  }
+
+  // --- strongest: 反復深化 Alpha-Beta (深さ3 -> 5, 制限時間 ~100ms, 分岐 10->8->6->5) ---
+  // 活三・飛び三・四の脅威を強く優先しつつ、PV先頭並び替えで探索効率を最大化
+  const ordered = [...candidates].sort((a, b) => {
+    const bonusA = (a.atk >= 15000 ? 35000 : 0) + (a.def >= 9500 ? 22000 : 0) + (a.atk >= 9500 ? 18000 : 0);
+    const bonusB = (b.atk >= 15000 ? 35000 : 0) + (b.def >= 9500 ? 22000 : 0) + (b.atk >= 9500 ? 18000 : 0);
+    return b.priority + bonusB - (a.priority + bonusA);
+  });
+
+  const ctx: GomokuSearchCtx = {
+    deadline: searchStart + 100,
+    aborted: false,
+  };
+  const strongestBranches = [8, 6, 5, 5] as const;
+
+  let bestMove = { row: ordered[0].row, col: ordered[0].col };
+  let bestScore = -Infinity;
+
+  for (const totalDepth of [3, 4, 5]) {
+    if (Date.now() >= ctx.deadline) break;
+    ctx.aborted = false;
+
+    let iterBestMove = bestMove;
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    let completedAny = false;
+
+    for (const cand of ordered) {
+      if (Date.now() >= ctx.deadline) {
+        ctx.aborted = true;
+        break;
+      }
+      sim[cand.row][cand.col] = bot.stone;
+      const lookahead = gomokuMinimax(
+        sim,
+        totalDepth - 1,
+        0,
+        alpha,
+        Infinity,
+        oppStone,
+        bot.stone,
+        allowOverline,
+        strongestBranches,
+        ctx
+      );
+      sim[cand.row][cand.col] = 0;
+
+      if (ctx.aborted) break;
+      completedAny = true;
+
+      const total = lookahead + cand.priority * 0.12;
+      if (total > iterBestScore) {
+        iterBestScore = total;
+        iterBestMove = { row: cand.row, col: cand.col };
+      }
+      if (total > alpha) alpha = total;
+    }
+
+    if (!ctx.aborted && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      // PVムーブを次イテレーションの先頭へ
+      const pvIdx = ordered.findIndex((c) => c.row === bestMove.row && c.col === bestMove.col);
+      if (pvIdx > 0) {
+        const [pv] = ordered.splice(pvIdx, 1);
+        ordered.unshift(pv);
+      }
+      if (bestScore >= 900000) break;
+    } else if (totalDepth === 3 && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      break;
+    } else {
+      break;
+    }
   }
 
   return { type: 'place', payload: bestMove };

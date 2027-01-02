@@ -1,4 +1,5 @@
-import type { CardShogiRules, PlayerInfo } from '../types/game';
+import type { CardShogiRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export interface MoveCardDef {
   id: string;
@@ -582,8 +583,329 @@ function evaluateBoard(
   return score;
 }
 
+const CARD_VECTORS_S0 = new Map<string, readonly [number, number][]>(
+  CARD_SHOGI_DECK.map((c) => [c.id, c.moves])
+);
+const CARD_VECTORS_S1 = new Map<string, readonly [number, number][]>(
+  CARD_SHOGI_DECK.map((c) => [c.id, c.moves.map(([dr, dc]): [number, number] => [-dr, -dc])])
+);
+
+function getCardShogiNow(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+interface CardShogiSimState {
+  board: Int8Array; // 0: empty, 1: s0 student, 2: s0 master, -1: s1 student, -2: s1 master
+  cards0: [string, string];
+  cards1: [string, string];
+  centerCard: string;
+  allowTempleWin: boolean;
+}
+
+interface CardShogiSimMove {
+  cardIdx: 0 | 1;
+  cardId: string;
+  fromIdx: number;
+  toIdx: number;
+  order: number;
+}
+
+interface CardShogiSearchCtx {
+  deadline: number;
+  aborted: boolean;
+  enhanced: boolean;
+}
+
+function createCardShogiSim(state: CardShogiInternalState): CardShogiSimState {
+  const board = new Int8Array(25);
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const p = state.board[r][c];
+      if (!p) continue;
+      const val = p.role === 'master' ? 2 : 1;
+      board[r * 5 + c] = p.owner === 0 ? val : -val;
+    }
+  }
+  return {
+    board,
+    cards0: [state.players[0].cards[0], state.players[0].cards[1]],
+    cards1: [state.players[1].cards[0], state.players[1].cards[1]],
+    centerCard: state.centerCard,
+    allowTempleWin: state.rules.allowTempleWin,
+  };
+}
+
+function generateSimMoves(sim: CardShogiSimState, side: 0 | 1): CardShogiSimMove[] {
+  const moves: CardShogiSimMove[] = [];
+  const cards = side === 0 ? sim.cards0 : sim.cards1;
+  const vecMap = side === 0 ? CARD_VECTORS_S0 : CARD_VECTORS_S1;
+  const sign = side === 0 ? 1 : -1;
+  const enemyMasterVal = -2 * sign;
+  const ownMasterVal = 2 * sign;
+  const enemyTempleIdx = side === 0 ? 2 : 22;
+
+  for (let cardIdx = 0 as 0 | 1; cardIdx < 2; cardIdx = (cardIdx + 1) as 0 | 1) {
+    const cardId = cards[cardIdx];
+    const vectors = vecMap.get(cardId);
+    if (!vectors) continue;
+
+    for (let idx = 0; idx < 25; idx++) {
+      const piece = sim.board[idx];
+      if (piece === 0 || (side === 0 ? piece < 0 : piece > 0)) continue;
+      const r = Math.floor(idx / 5);
+      const c = idx % 5;
+
+      for (let v = 0; v < vectors.length; v++) {
+        const nr = r + vectors[v][0];
+        const nc = c + vectors[v][1];
+        if (nr < 0 || nr >= 5 || nc < 0 || nc >= 5) continue;
+        const toIdx = nr * 5 + nc;
+        const target = sim.board[toIdx];
+        if (target !== 0 && (side === 0 ? target > 0 : target < 0)) continue;
+
+        let order = 0;
+        if (target === enemyMasterVal) {
+          order = 100000;
+        } else if (sim.allowTempleWin && piece === ownMasterVal && toIdx === enemyTempleIdx) {
+          order = 100000;
+        } else if (target !== 0) {
+          order = 500;
+        }
+        // Center advancement bonus for ordering
+        order += (4 - (Math.abs(nr - 2) + Math.abs(nc - 2))) * 6;
+        if (piece === ownMasterVal && sim.allowTempleWin) {
+          const goalRow = side === 0 ? 0 : 4;
+          order += (6 - (Math.abs(nr - goalRow) + Math.abs(nc - 2))) * 5;
+        }
+
+        moves.push({ cardIdx, cardId, fromIdx: idx, toIdx, order });
+      }
+    }
+  }
+
+  moves.sort((a, b) => b.order - a.order);
+  return moves;
+}
+
+function evaluateSimBoard(
+  sim: CardShogiSimState,
+  perspectiveSide: 0 | 1,
+  enhanced: boolean
+): number {
+  const board = sim.board;
+  let s0Score = 0;
+  let s1Score = 0;
+  let s0MasterR = -1;
+  let s0MasterC = -1;
+  let s1MasterR = -1;
+  let s1MasterC = -1;
+
+  for (let idx = 0; idx < 25; idx++) {
+    const cell = board[idx];
+    if (cell === 0) continue;
+    const r = Math.floor(idx / 5);
+    const c = idx % 5;
+    const centerBonus = 4 - (Math.abs(r - 2) + Math.abs(c - 2));
+
+    if (cell > 0) {
+      if (cell === 2) {
+        s0MasterR = r;
+        s0MasterC = c;
+        s0Score += 500 + centerBonus * 3;
+        if (sim.allowTempleWin) {
+          const dist = r + Math.abs(c - 2);
+          s0Score += (6 - dist) * (enhanced ? 10 : 6);
+        }
+      } else {
+        s0Score += (enhanced ? 115 : 100) + centerBonus * (enhanced ? 6 : 5);
+      }
+    } else {
+      if (cell === -2) {
+        s1MasterR = r;
+        s1MasterC = c;
+        s1Score += 500 + centerBonus * 3;
+        if (sim.allowTempleWin) {
+          const dist = 4 - r + Math.abs(c - 2);
+          s1Score += (6 - dist) * (enhanced ? 10 : 6);
+        }
+      } else {
+        s1Score += (enhanced ? 115 : 100) + centerBonus * (enhanced ? 6 : 5);
+      }
+    }
+  }
+
+  if (enhanced) {
+    // 1. 機動力（両陣営の現在カードでの合法手数）＋ 王手脅威 ＋ 王座到達脅威
+    const evalMobilityAndThreats = (
+      side: 0 | 1,
+      ownMasterR: number,
+      ownMasterC: number,
+      enemyMasterIdx: number
+    ): number => {
+      const cards = side === 0 ? sim.cards0 : sim.cards1;
+      const vecMap = side === 0 ? CARD_VECTORS_S0 : CARD_VECTORS_S1;
+      const enemyTempleIdx = side === 0 ? 2 : 22;
+      let mobility = 0;
+      let threatensEnemyMaster = false;
+      let threatensTemple = false;
+
+      for (let ci = 0; ci < 2; ci++) {
+        const vecs = vecMap.get(cards[ci]);
+        if (!vecs) continue;
+        for (let idx = 0; idx < 25; idx++) {
+          const p = board[idx];
+          if (p === 0 || (side === 0 ? p < 0 : p > 0)) continue;
+          const r = Math.floor(idx / 5);
+          const c = idx % 5;
+          const isMaster = p === 2 || p === -2;
+
+          for (let v = 0; v < vecs.length; v++) {
+            const nr = r + vecs[v][0];
+            const nc = c + vecs[v][1];
+            if (nr < 0 || nr >= 5 || nc < 0 || nc >= 5) continue;
+            const toIdx = nr * 5 + nc;
+            const target = board[toIdx];
+            if (target !== 0 && (side === 0 ? target > 0 : target < 0)) continue;
+            mobility++;
+            if (toIdx === enemyMasterIdx) threatensEnemyMaster = true;
+            if (sim.allowTempleWin && isMaster && toIdx === enemyTempleIdx) {
+              threatensTemple = true;
+            }
+          }
+        }
+      }
+
+      // 王の護衛（自軍弟子が王の周囲8マスにいる数）
+      let guards = 0;
+      if (ownMasterR !== -1) {
+        const studentVal = side === 0 ? 1 : -1;
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const nr = ownMasterR + dr;
+            const nc = ownMasterC + dc;
+            if (nr >= 0 && nr < 5 && nc >= 0 && nc < 5 && board[nr * 5 + nc] === studentVal) {
+              guards++;
+            }
+          }
+        }
+      }
+
+      let bonus = mobility * 3.5 + guards * 10;
+      if (threatensEnemyMaster) bonus += 42;
+      if (threatensTemple) bonus += 65;
+      return bonus;
+    };
+
+    const s1MasterIdx = s1MasterR >= 0 ? s1MasterR * 5 + s1MasterC : -1;
+    const s0MasterIdx = s0MasterR >= 0 ? s0MasterR * 5 + s0MasterC : -1;
+    s0Score += evalMobilityAndThreats(0, s0MasterR, s0MasterC, s1MasterIdx);
+    s1Score += evalMobilityAndThreats(1, s1MasterR, s1MasterC, s0MasterIdx);
+  }
+
+  const diff = s0Score - s1Score;
+  return perspectiveSide === 0 ? diff : -diff;
+}
+
+function cardShogiNegamax(
+  sim: CardShogiSimState,
+  side: 0 | 1,
+  depth: number,
+  ply: number,
+  alpha: number,
+  beta: number,
+  ctx: CardShogiSearchCtx
+): number {
+  if (ctx.aborted || getCardShogiNow() >= ctx.deadline) {
+    ctx.aborted = true;
+    return evaluateSimBoard(sim, side, ctx.enhanced);
+  }
+
+  if (depth <= 0) {
+    return evaluateSimBoard(sim, side, ctx.enhanced);
+  }
+
+  const oppSide: 0 | 1 = side === 0 ? 1 : 0;
+  const myCards = side === 0 ? sim.cards0 : sim.cards1;
+  const enemyMasterVal = side === 0 ? -2 : 2;
+  const ownMasterVal = side === 0 ? 2 : -2;
+  const enemyTempleIdx = side === 0 ? 2 : 22;
+
+  const moves = generateSimMoves(sim, side);
+
+  // パス（合法手なし時は手札1枚を中央カードと交換して手番交代）
+  if (moves.length === 0) {
+    let best = -Infinity;
+    let localAlpha = alpha;
+    for (let cardIdx = 0 as 0 | 1; cardIdx < 2; cardIdx = (cardIdx + 1) as 0 | 1) {
+      const used = myCards[cardIdx];
+      const prevCenter = sim.centerCard;
+      myCards[cardIdx] = prevCenter;
+      sim.centerCard = used;
+
+      const val = -cardShogiNegamax(sim, oppSide, depth - 1, ply + 1, -beta, -localAlpha, ctx);
+
+      myCards[cardIdx] = used;
+      sim.centerCard = prevCenter;
+
+      if (val > best) best = val;
+      if (val > localAlpha) localAlpha = val;
+      if (localAlpha >= beta || ctx.aborted) break;
+    }
+    return best;
+  }
+
+  let best = -Infinity;
+  let localAlpha = alpha;
+
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    const movingPiece = sim.board[m.fromIdx];
+    const capturedPiece = sim.board[m.toIdx];
+
+    // 即勝利（王の捕獲 or 王座到達）
+    if (
+      capturedPiece === enemyMasterVal ||
+      (sim.allowTempleWin && movingPiece === ownMasterVal && m.toIdx === enemyTempleIdx)
+    ) {
+      return 50000 - ply * 100;
+    }
+
+    const prevCenter = sim.centerCard;
+    sim.board[m.fromIdx] = 0;
+    sim.board[m.toIdx] = movingPiece;
+    sim.centerCard = m.cardId;
+    myCards[m.cardIdx] = prevCenter;
+
+    const val = -cardShogiNegamax(sim, oppSide, depth - 1, ply + 1, -beta, -localAlpha, ctx);
+
+    myCards[m.cardIdx] = m.cardId;
+    sim.centerCard = prevCenter;
+    sim.board[m.fromIdx] = movingPiece;
+    sim.board[m.toIdx] = capturedPiece;
+
+    if (ctx.aborted) break;
+    if (val > best) best = val;
+    if (val > localAlpha) localAlpha = val;
+    if (localAlpha >= beta) break;
+  }
+
+  return best === -Infinity ? evaluateSimBoard(sim, side, ctx.enhanced) : best;
+}
+
+function simMoveToCardShogiMove(m: CardShogiSimMove): CardShogiMove {
+  return {
+    cardId: m.cardId,
+    fromRow: Math.floor(m.fromIdx / 5),
+    fromCol: m.fromIdx % 5,
+    toRow: Math.floor(m.toIdx / 5),
+    toCol: m.toIdx % 5,
+  };
+}
+
 export function computeCardShogiBotAction(
-  state: CardShogiInternalState
+  state: CardShogiInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
@@ -594,66 +916,171 @@ export function computeCardShogiBotAction(
   const legal = getLegalMovesForSide(state.board, bot.cards, botSide);
 
   if (legal.length === 0) {
+    if (difficulty === 'normal') {
+      return { type: 'pass', payload: { cardId: bot.cards[0] } };
+    }
+    // strong / strongest: どちらのカードを中央と交換すべきか探索で判断
+    const sim = createCardShogiSim(state);
+    const myCards = botSide === 0 ? sim.cards0 : sim.cards1;
+    const ctx: CardShogiSearchCtx = {
+      deadline: getCardShogiNow() + 30,
+      aborted: false,
+      enhanced: difficulty === 'strongest',
+    };
+    let bestCardId = bot.cards[0];
+    let bestScore = -Infinity;
+    for (let cardIdx = 0 as 0 | 1; cardIdx < 2; cardIdx = (cardIdx + 1) as 0 | 1) {
+      const used = myCards[cardIdx];
+      const prevCenter = sim.centerCard;
+      myCards[cardIdx] = prevCenter;
+      sim.centerCard = used;
+      const val = -cardShogiNegamax(sim, oppSide, 2, 1, -Infinity, Infinity, ctx);
+      myCards[cardIdx] = used;
+      sim.centerCard = prevCenter;
+      if (val > bestScore) {
+        bestScore = val;
+        bestCardId = used;
+      }
+    }
+    return { type: 'pass', payload: { cardId: bestCardId } };
+  }
+
+  // --- normal: 1手読み evaluateBoard + 即勝ち判定 + pickScoredMove ノイズ (~30) ---
+  if (difficulty === 'normal') {
+    const scored: { move: CardShogiMove; score: number }[] = [];
+
+    for (const m of legal) {
+      const res = applyCardShogiAction(state, bot.id, { type: 'move', payload: m });
+      if (res.error) continue;
+      const next = res.state;
+
+      if (next.phase === 'finished' && next.winnerId === bot.id) {
+        return { type: 'move', payload: m };
+      }
+
+      const captured = state.board[m.toRow][m.toCol];
+      const score =
+        evaluateBoard(next.board, botSide, state.rules.allowTempleWin) + (captured ? 12 : 0);
+      scored.push({ move: m, score });
+    }
+
+    const chosen = pickScoredMove(scored, 'normal', { normalNoise: 30, normalTopK: 4 });
+    return { type: 'move', payload: chosen ?? legal[0] };
+  }
+
+  // --- strong (深さ3 Alpha-Beta, ~45ms) & strongest (反復深化 深さ4->5 Alpha-Beta, ~90ms) ---
+  const sim = createCardShogiSim(state);
+  const simMoves = generateSimMoves(sim, botSide);
+  if (simMoves.length === 0) {
     return { type: 'pass', payload: { cardId: bot.cards[0] } };
   }
 
-  let bestMove = legal[0];
-  let bestScore = -Infinity;
+  const enemyMasterVal = botSide === 0 ? -2 : 2;
+  const ownMasterVal = botSide === 0 ? 2 : -2;
+  const enemyTempleIdx = botSide === 0 ? 2 : 22;
 
-  for (const m of legal) {
-    const res = applyCardShogiAction(state, bot.id, { type: 'move', payload: m });
-    if (res.error) continue;
-    const next = res.state;
-
-    // 1. 即勝利手なら即決
-    if (next.phase === 'finished' && next.winnerId === bot.id) {
-      return { type: 'move', payload: m };
-    }
-
-    // 2. 相手の反撃（1手先ミニマックス）を評価
-    const oppMoves = getLegalMovesForSide(next.board, next.players[oppSide].cards, oppSide);
-    let worstForBot = evaluateBoard(next.board, botSide, state.rules.allowTempleWin);
-
-    if (oppMoves.length > 0) {
-      let oppBestThreat = Infinity;
-      for (const om of oppMoves) {
-        const target = next.board[om.toRow][om.toCol];
-        const mover = next.board[om.fromRow][om.fromCol];
-        // 相手が王を取る or 王座到達できるなら即敗北ライン
-        if (target && target.owner === botSide && target.role === 'master') {
-          oppBestThreat = -100000;
-          break;
-        }
-        const oppGoalRow = oppSide === 0 ? 0 : 4;
-        if (
-          state.rules.allowTempleWin &&
-          mover?.role === 'master' &&
-          om.toRow === oppGoalRow &&
-          om.toCol === 2
-        ) {
-          oppBestThreat = -100000;
-          break;
-        }
-
-        // 簡易1手先評価
-        let val = worstForBot;
-        if (target && target.owner === botSide) {
-          val -= 95;
-        }
-        if (val < oppBestThreat) oppBestThreat = val;
-      }
-      worstForBot = oppBestThreat;
-    }
-
-    // 捕獲ボーナス＋微小ランダム性
-    const captured = state.board[m.toRow][m.toCol];
-    const score = worstForBot + (captured ? 12 : 0) + Math.random() * 2.5;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = m;
+  // 即勝利手は探索前に即決
+  for (const m of simMoves) {
+    const movingPiece = sim.board[m.fromIdx];
+    const target = sim.board[m.toIdx];
+    if (
+      target === enemyMasterVal ||
+      (sim.allowTempleWin && movingPiece === ownMasterVal && m.toIdx === enemyTempleIdx)
+    ) {
+      return { type: 'move', payload: simMoveToCardShogiMove(m) };
     }
   }
 
-  return { type: 'move', payload: bestMove };
+  const isStrongest = difficulty === 'strongest';
+  const startTime = getCardShogiNow();
+  const budgetMs = isStrongest ? 90 : 45;
+  const deadline = startTime + budgetMs;
+  const depths = isStrongest ? [3, 4, 5] : [3];
+  const myCards = botSide === 0 ? sim.cards0 : sim.cards1;
+
+  let bestMove = simMoves[0];
+  let bestScore = -Infinity;
+
+  for (const searchDepth of depths) {
+    if (getCardShogiNow() >= deadline) break;
+
+    const ctx: CardShogiSearchCtx = {
+      deadline,
+      aborted: false,
+      enhanced: isStrongest,
+    };
+
+    let iterBestMove = simMoves[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    let completedAny = false;
+
+    for (let i = 0; i < simMoves.length; i++) {
+      if (getCardShogiNow() >= deadline) {
+        ctx.aborted = true;
+        break;
+      }
+
+      const m = simMoves[i];
+      const movingPiece = sim.board[m.fromIdx];
+      const capturedPiece = sim.board[m.toIdx];
+      const prevCenter = sim.centerCard;
+
+      sim.board[m.fromIdx] = 0;
+      sim.board[m.toIdx] = movingPiece;
+      sim.centerCard = m.cardId;
+      myCards[m.cardIdx] = prevCenter;
+
+      let score = -cardShogiNegamax(
+        sim,
+        oppSide,
+        searchDepth - 1,
+        1,
+        -Infinity,
+        -alpha,
+        ctx
+      );
+
+      myCards[m.cardIdx] = m.cardId;
+      sim.centerCard = prevCenter;
+      sim.board[m.fromIdx] = movingPiece;
+      sim.board[m.toIdx] = capturedPiece;
+
+      if (ctx.aborted) break;
+      completedAny = true;
+
+      if (!isStrongest) {
+        score += (Math.random() - 0.5) * 3;
+      }
+
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBestMove = m;
+      }
+      if (score > alpha) {
+        alpha = score;
+      }
+      if (score >= 40000) break;
+    }
+
+    if (!ctx.aborted && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      // PVムーブを先頭に移動して次深さの枝刈りを最大化
+      const pvIdx = simMoves.indexOf(bestMove);
+      if (pvIdx > 0) {
+        simMoves.splice(pvIdx, 1);
+        simMoves.unshift(bestMove);
+      }
+      if (bestScore >= 40000) break;
+    } else if (searchDepth === depths[0] && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  return { type: 'move', payload: simMoveToCardShogiMove(bestMove) };
 }

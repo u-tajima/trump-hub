@@ -1,4 +1,4 @@
-import type { PlayerInfo, RouletteRules } from '../types/game';
+import type { CpuDifficulty, PlayerInfo, RouletteRules } from '../types/game';
 
 // ヨーロピアンルーレットの公式37ポケット配列（時計回り）
 export const EUROPEAN_WHEEL_ORDER: readonly number[] = [
@@ -328,28 +328,199 @@ export function applyRouletteAction(
   return { state, error: '不明なアクションです' };
 }
 
+function pickRandomBetKind(kinds: RouletteBetKind[]): RouletteBetKind {
+  return kinds[Math.floor(Math.random() * kinds.length)];
+}
+
 export function computeRouletteBotAction(
   state: RouletteInternalState,
-  botId: string
+  botId: string,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.subPhase !== 'betting') return null;
   const bot = state.players.find((p) => p.id === botId);
   if (!bot || !bot.isBot || bot.confirmed) return null;
 
-  const unit = state.rules.minBet;
+  const unit = Math.max(1, state.rules.minBet);
   if (bot.chips < unit) {
+    return { type: 'confirmBets' };
+  }
+
+  const outsideKinds: RouletteBetKind[] = ['red', 'black', 'even', 'odd', 'low', 'high'];
+  const dozenKinds: RouletteBetKind[] = ['dozen1', 'dozen2', 'dozen3'];
+
+  // === NORMAL: 順位・残りラウンド非考慮のカジュアルランダムベット ===
+  if (difficulty === 'normal') {
+    if (bot.bets.length === 0) {
+      const r = Math.random();
+      const mult = Math.min(3, Math.max(1, Math.floor(Math.random() * 3) + 1));
+      const amount = Math.min(bot.chips, unit * mult);
+      if (r < 0.5) {
+        return {
+          type: 'placeBet',
+          payload: { kind: pickRandomBetKind(outsideKinds), amount },
+        };
+      }
+      if (r < 0.8) {
+        return {
+          type: 'placeBet',
+          payload: { kind: pickRandomBetKind(dozenKinds), amount },
+        };
+      }
+      return {
+        type: 'placeBet',
+        payload: { kind: 'straight', value: Math.floor(Math.random() * 37), amount: Math.min(bot.chips, unit) },
+      };
+    }
+
+    if (bot.bets.length === 1 && bot.chips >= unit && Math.random() < 0.45) {
+      const r = Math.random();
+      if (r < 0.5) {
+        return {
+          type: 'placeBet',
+          payload: { kind: 'straight', value: Math.floor(Math.random() * 37), amount: unit },
+        };
+      }
+      return {
+        type: 'placeBet',
+        payload: { kind: pickRandomBetKind(outsideKinds), amount: unit },
+      };
+    }
+
     return { type: 'confirmBets' };
   }
 
   const totalCurrentBet = bot.bets.reduce((s, b) => s + b.amount, 0);
   const effectiveStack = bot.chips + totalCurrentBet;
-  const leaderChips = Math.max(
-    ...state.players.map((p) => p.chips + p.bets.reduce((s, b) => s + b.amount, 0))
-  );
+  const others = state.players.filter((p) => p.id !== bot.id);
+  const topOtherStack = others.length > 0
+    ? Math.max(...others.map((p) => p.chips + p.bets.reduce((s, b) => s + b.amount, 0)))
+    : effectiveStack;
+  const leaderChips = Math.max(effectiveStack, topOtherStack);
   const deficit = Math.max(0, leaderChips - effectiveStack);
   const isFinalRound = state.rules.rounds > 0 && state.round >= state.rules.rounds;
+  const roundsLeft =
+    state.rules.rounds > 0 ? Math.max(0, state.rules.rounds - state.round) : 99;
 
-  // トップ独走中の最終ラウンドは最小ベットで手堅く逃げ切る
+  // === STRONGEST: 残りラウンド＆他プレイヤーのスタック/確定ベットを考慮した分散最適トーナメント戦術 ===
+  if (difficulty === 'strongest') {
+    // すでにアウトサイドまたはダズンを配置済みなら無駄なサイドベットは打たず即確定
+    if (bot.bets.length > 0 && bot.bets[0].kind !== 'straight') {
+      return { type: 'confirmBets' };
+    }
+
+    // 他プレイヤーが確定済みの場合、その「期待/最大到達ライン」も参照
+    const topConfirmedPotential = others.reduce((mx, p) => {
+      if (!p.confirmed) return Math.max(mx, p.chips);
+      const bestSingleHit = p.bets.reduce(
+        (bMax, b) => Math.max(bMax, b.amount * getBetPayoutMultiplier(b.kind)),
+        0
+      );
+      return Math.max(mx, p.chips + bestSingleHit);
+    }, 0);
+
+    const isLeading = effectiveStack > topOtherStack;
+    const lead = Math.max(0, effectiveStack - topOtherStack);
+
+    // 1. リードしている場合：無駄なストレートを排除し、最小分散でリードを固定
+    if (isLeading) {
+      if (bot.bets.length > 0) return { type: 'confirmBets' };
+
+      if (isFinalRound) {
+        // 2位が勝っても逆転されないなら最小1単位で完全ロック
+        if (effectiveStack - unit > topConfirmedPotential) {
+          return {
+            type: 'placeBet',
+            payload: { kind: pickRandomBetKind(outsideKinds), amount: unit },
+          };
+        }
+        // 2位の追い上げ圏内なら、勝てば確実に突き放しつつ負けてもリードを維持できる最小限のアウトサイド
+        const safeAmount = Math.max(unit, Math.min(bot.chips, Math.floor(lead * 0.5) || unit));
+        return {
+          type: 'placeBet',
+          payload: { kind: pickRandomBetKind(outsideKinds), amount: safeAmount },
+        };
+      }
+
+      // 中盤リード時：1〜2単位の堅実なアウトサイド（スタックの10%以内）のみ
+      const conservative = Math.max(
+        unit,
+        Math.min(bot.chips, Math.min(unit * 2, Math.floor((effectiveStack * 0.1) / unit) * unit))
+      );
+      return {
+        type: 'placeBet',
+        payload: { kind: pickRandomBetKind(outsideKinds), amount: conservative },
+      };
+    }
+
+    // 2. ビハインドまたは同点：目標純増額（need）を達成する勝率最大の配当帯を選択（ボールドプレイ最適理論）
+    // 最終・終盤は1位を超える額を直接狙い、序盤〜中盤は残りラウンドで分割して破産を抑える
+    const targetGap =
+      isFinalRound
+        ? Math.max(unit, Math.max(deficit, topConfirmedPotential - effectiveStack) + unit)
+        : roundsLeft === 1
+        ? Math.max(unit, Math.ceil(deficit * 0.75) + unit)
+        : Math.max(unit, Math.ceil(deficit / Math.min(3, Math.max(1, roundsLeft))) + unit);
+
+    // 継続中のストレートクラスタ配置（3倍超の逆転が必要な局面）
+    if (bot.bets.length > 0 && bot.bets[0].kind === 'straight') {
+      const perBet = bot.bets[0].amount;
+      const used = new Set(bot.bets.map((b) => b.value ?? -1));
+      // 36 * perBet で目標に届く最大個数kまで distinct straight を追加
+      const maxAffordable = Math.min(8, Math.floor(effectiveStack / Math.max(1, perBet)));
+      if (bot.bets.length < maxAffordable && bot.chips >= perBet && used.size < 37) {
+        let pick = Math.floor(Math.random() * 37);
+        while (used.has(pick)) {
+          pick = (pick + 1) % 37;
+        }
+        return {
+          type: 'placeBet',
+          payload: { kind: 'straight', value: pick, amount: perBet },
+        };
+      }
+      return { type: 'confirmBets' };
+    }
+
+    // Tier 1: アウトサイド（2倍、勝率 18/37 ≒ 48.6%）で目標到達できる場合
+    if (targetGap <= effectiveStack) {
+      const amount = Math.max(unit, Math.min(bot.chips, Math.ceil(targetGap / unit) * unit));
+      return {
+        type: 'placeBet',
+        payload: { kind: pickRandomBetKind(outsideKinds), amount },
+      };
+    }
+
+    // Tier 2: 単一ダズン（3倍 = +2倍利益、勝率 12/37 ≒ 32.4%）で目標到達できる場合
+    if (targetGap <= effectiveStack * 2 || roundsLeft >= 2) {
+      const neededStake = Math.ceil(targetGap / 2 / unit) * unit;
+      const cap = roundsLeft >= 2 ? Math.floor(effectiveStack * 0.65) : effectiveStack;
+      const amount = Math.max(unit, Math.min(bot.chips, Math.min(cap, neededStake)));
+      return {
+        type: 'placeBet',
+        payload: { kind: pickRandomBetKind(dozenKinds), amount },
+      };
+    }
+
+    // Tier 3: 3倍超の逆転が必須な終盤 → 目標到達を満たす最大個数kの集中ストレートクラスタ（勝率 k/37 を最大化）
+    const targetTotal = effectiveStack + targetGap;
+    let bestK = 1;
+    let bestPerBet = Math.min(bot.chips, Math.floor(effectiveStack / unit) * unit);
+    for (let k = 8; k >= 1; k--) {
+      const rawPer = Math.floor(effectiveStack / k / unit) * unit;
+      if (rawPer >= unit && rawPer * 36 >= targetTotal) {
+        bestK = k;
+        bestPerBet = rawPer;
+        break;
+      }
+    }
+    const perBet = Math.max(unit, Math.min(bot.chips, bestPerBet || Math.floor(effectiveStack / bestK)));
+    return {
+      type: 'placeBet',
+      payload: { kind: 'straight', value: Math.floor(Math.random() * 37), amount: perBet },
+    };
+  }
+
+  // === STRONG: 差額対応のアウトサイド/2ダズン切替 + 最終ラウンド防衛 ===
   if (isFinalRound && deficit === 0 && bot.bets.length === 0) {
     return {
       type: 'placeBet',
@@ -357,20 +528,16 @@ export function computeRouletteBotAction(
     };
   }
 
-  // 1手目：メインのベースベット（2ダズン戦術の1つ目、または2倍アウトサイド）
   if (bot.bets.length === 0) {
     if (deficit > unit * 4) {
-      // 差をつけられている時は3倍配当のダズンを厚めに狙う
-      const dozens: RouletteBetKind[] = ['dozen1', 'dozen2', 'dozen3'];
-      const pick = dozens[Math.floor(Math.random() * dozens.length)];
+      const pick = pickRandomBetKind(dozenKinds);
       const mult = Math.min(5, Math.max(2, Math.floor(bot.chips / unit / 3)));
       return {
         type: 'placeBet',
         payload: { kind: pick, amount: Math.min(bot.chips, unit * mult) },
       };
     }
-    const outside: RouletteBetKind[] = ['red', 'black', 'even', 'odd', 'low', 'high'];
-    const pick = outside[Math.floor(Math.random() * outside.length)];
+    const pick = pickRandomBetKind(outsideKinds);
     const mult = Math.min(4, Math.max(1, Math.floor(bot.chips / unit / 4)));
     return {
       type: 'placeBet',
@@ -378,22 +545,17 @@ export function computeRouletteBotAction(
     };
   }
 
-  // 2手目：異なるダズンまたはストレート1点張りを組み合わせてカバー率・爆発力を高める
   if (bot.bets.length === 1 && bot.chips >= unit * 2) {
     const firstKind = bot.bets[0].kind;
     if (firstKind === 'dozen1' || firstKind === 'dozen2' || firstKind === 'dozen3') {
-      // 2ダズンカバー戦術（37枠中24枠＝約64.9%の勝率で利益を出す定番戦術）
-      const otherDozens = (['dozen1', 'dozen2', 'dozen3'] as RouletteBetKind[]).filter(
-        (k) => k !== firstKind
-      );
-      const secondDozen = otherDozens[Math.floor(Math.random() * otherDozens.length)];
+      const otherDozens = dozenKinds.filter((k) => k !== firstKind);
+      const secondDozen = pickRandomBetKind(otherDozens);
       const amount = Math.min(bot.chips, bot.bets[0].amount);
       return {
         type: 'placeBet',
         payload: { kind: secondDozen, amount },
       };
     }
-    // アウトサイド＋36倍ストレートのお守り1点狙い
     const luckyNumber = Math.floor(Math.random() * 37);
     return {
       type: 'placeBet',

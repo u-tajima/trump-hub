@@ -1,4 +1,5 @@
-import type { PlayerInfo, ReversiRules } from '../types/game';
+import type { CpuDifficulty, PlayerInfo, ReversiRules } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type ReversiCell = 0 | 1 | 2; // 0: empty, 1: black (player 0), 2: white (player 1)
 
@@ -240,7 +241,37 @@ function getPositionalWeight(board: ReversiCell[][], r: number, c: number, color
   return 4;
 }
 
-function evaluateReversiBoard(board: ReversiCell[][], botColor: 1 | 2): number {
+function countCornerStableEdgeStones(board: ReversiCell[][], color: 1 | 2): number {
+  const n = board.length;
+  const last = n - 1;
+  let stable = 0;
+  const corners: [number, number, [number, number][]][] = [
+    [0, 0, [[0, 1], [1, 0]]],
+    [0, last, [[0, -1], [1, 0]]],
+    [last, 0, [[0, 1], [-1, 0]]],
+    [last, last, [[0, -1], [-1, 0]]],
+  ];
+  for (const [cr, cc, dirs] of corners) {
+    if (board[cr][cc] !== color) continue;
+    stable += 1;
+    for (const [dr, dc] of dirs) {
+      let r = cr + dr;
+      let c = cc + dc;
+      while (r >= 0 && r < n && c >= 0 && c < n && board[r][c] === color) {
+        stable += 1;
+        r += dr;
+        c += dc;
+      }
+    }
+  }
+  return stable;
+}
+
+function evaluateReversiBoard(
+  board: ReversiCell[][],
+  botColor: 1 | 2,
+  advanced = false
+): number {
   const oppColor: 1 | 2 = botColor === 1 ? 2 : 1;
   const n = board.length;
   let emptyCount = 0;
@@ -300,7 +331,24 @@ function evaluateReversiBoard(board: ReversiCell[][], botColor: 1 | 2): number {
   const frontierScore = (oppFrontier - myFrontier) * (progress < 0.7 ? 7 : 2);
   const discDiffScore = (myStones - oppStones) * (progress > 0.75 ? 14 : -2);
 
-  return posScore + mobilityScore + frontierScore + discDiffScore;
+  let extra = 0;
+  if (advanced) {
+    const myStable = countCornerStableEdgeStones(board, botColor);
+    const oppStable = countCornerStableEdgeStones(board, oppColor);
+    extra += (myStable - oppStable) * 24;
+    if (emptyCount <= 16) {
+      extra += emptyCount % 2 === 1 ? 14 : -14;
+    }
+  }
+
+  return posScore + mobilityScore + frontierScore + discDiffScore + extra;
+}
+
+interface ReversiSearchContext {
+  deadline: number;
+  aborted: boolean;
+  advanced: boolean;
+  nodes: number;
 }
 
 function reversiMinimax(
@@ -310,10 +358,16 @@ function reversiMinimax(
   beta: number,
   currentColor: 1 | 2,
   botColor: 1 | 2,
-  passedPrev: boolean
+  passedPrev: boolean,
+  ctx: ReversiSearchContext
 ): number {
+  ctx.nodes++;
+  if ((ctx.nodes & 255) === 0 && Date.now() >= ctx.deadline) {
+    ctx.aborted = true;
+    return 0;
+  }
   if (depth <= 0) {
-    return evaluateReversiBoard(board, botColor);
+    return evaluateReversiBoard(board, botColor, ctx.advanced);
   }
 
   const oppColor: 1 | 2 = currentColor === 1 ? 2 : 1;
@@ -321,9 +375,9 @@ function reversiMinimax(
 
   if (moves.length === 0) {
     if (passedPrev) {
-      return evaluateReversiBoard(board, botColor);
+      return evaluateReversiBoard(board, botColor, ctx.advanced);
     }
-    return reversiMinimax(board, depth - 1, alpha, beta, oppColor, botColor, true);
+    return reversiMinimax(board, depth - 1, alpha, beta, oppColor, botColor, true, ctx);
   }
 
   // Move ordering: 角や好位置を先に探索して枝刈り効率を高める
@@ -339,7 +393,8 @@ function reversiMinimax(
     for (const m of moves) {
       const flipped = getFlippedStones(board, m.row, m.col, currentColor);
       const nextBoard = applyMoveToBoard(board, m.row, m.col, currentColor, flipped);
-      const val = reversiMinimax(nextBoard, depth - 1, alpha, beta, oppColor, botColor, false);
+      const val = reversiMinimax(nextBoard, depth - 1, alpha, beta, oppColor, botColor, false, ctx);
+      if (ctx.aborted) return 0;
       if (val > best) best = val;
       if (best > alpha) alpha = best;
       if (beta <= alpha) break;
@@ -350,7 +405,8 @@ function reversiMinimax(
     for (const m of moves) {
       const flipped = getFlippedStones(board, m.row, m.col, currentColor);
       const nextBoard = applyMoveToBoard(board, m.row, m.col, currentColor, flipped);
-      const val = reversiMinimax(nextBoard, depth - 1, alpha, beta, oppColor, botColor, false);
+      const val = reversiMinimax(nextBoard, depth - 1, alpha, beta, oppColor, botColor, false, ctx);
+      if (ctx.aborted) return 0;
       if (val < best) best = val;
       if (best < beta) beta = best;
       if (beta <= alpha) break;
@@ -359,7 +415,10 @@ function reversiMinimax(
   }
 }
 
-export function computeReversiBotAction(state: ReversiInternalState): { type: string; payload?: unknown } | null {
+export function computeReversiBotAction(
+  state: ReversiInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
   const bot = state.players[state.turnIndex];
   const moves = getValidMoves(state.board, bot.color);
   if (moves.length === 0) return null;
@@ -372,29 +431,95 @@ export function computeReversiBotAction(state: ReversiInternalState): { type: st
     }
   }
 
-  // 残り10手以下は完全読みに近い深さ、通常時は5手先までAlpha-Beta探索
-  const searchDepth = emptyCount <= 10 ? emptyCount : 5;
   const oppColor: 1 | 2 = bot.color === 1 ? 2 : 1;
-
   moves.sort(
     (a, b) =>
       getPositionalWeight(state.board, b.row, b.col, bot.color) -
       getPositionalWeight(state.board, a.row, a.col, bot.color)
   );
 
-  let bestMove = moves[0];
-  let bestScore = -Infinity;
-  let alpha = -Infinity;
+  if (difficulty === 'normal') {
+    const depth = emptyCount <= 4 ? emptyCount : 2;
+    const ctx: ReversiSearchContext = {
+      deadline: Date.now() + 40,
+      aborted: false,
+      advanced: false,
+      nodes: 0,
+    };
+    const scored = moves.map((m) => {
+      const flipped = getFlippedStones(state.board, m.row, m.col, bot.color);
+      const nextBoard = applyMoveToBoard(state.board, m.row, m.col, bot.color, flipped);
+      const score = reversiMinimax(nextBoard, depth - 1, -Infinity, Infinity, oppColor, bot.color, false, ctx);
+      return { move: m, score };
+    });
+    const picked = pickScoredMove(scored, 'normal', { normalNoise: 32, normalTopK: 3 }) ?? moves[0];
+    return { type: 'place', payload: picked };
+  }
 
-  for (const m of moves) {
-    const flipped = getFlippedStones(state.board, m.row, m.col, bot.color);
-    const nextBoard = applyMoveToBoard(state.board, m.row, m.col, bot.color, flipped);
-    const score = reversiMinimax(nextBoard, searchDepth - 1, alpha, Infinity, oppColor, bot.color, false);
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = m;
+  if (difficulty === 'strong') {
+    const searchDepth = emptyCount <= 9 ? emptyCount : 5;
+    const ctx: ReversiSearchContext = {
+      deadline: Date.now() + 65,
+      aborted: false,
+      advanced: false,
+      nodes: 0,
+    };
+    let bestMove = moves[0];
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
+    for (const m of moves) {
+      const flipped = getFlippedStones(state.board, m.row, m.col, bot.color);
+      const nextBoard = applyMoveToBoard(state.board, m.row, m.col, bot.color, flipped);
+      const score = reversiMinimax(nextBoard, searchDepth - 1, alpha, Infinity, oppColor, bot.color, false, ctx);
+      if (ctx.aborted) break;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = m;
+      }
+      if (score > alpha) alpha = score;
     }
-    if (score > alpha) alpha = score;
+    return { type: 'place', payload: bestMove };
+  }
+
+  // strongest: 反復深化（時間予算 95ms）+ 終盤12手完全読み + 確定石/パリティ評価
+  const maxDepth = emptyCount <= 12 ? emptyCount : 7;
+  const startDepth = emptyCount <= 12 ? Math.min(6, emptyCount) : 5;
+  const deadline = Date.now() + 95;
+  let bestMove = moves[0];
+  let orderedMoves = [...moves];
+
+  for (let depth = startDepth; depth <= maxDepth; depth++) {
+    const ctx: ReversiSearchContext = {
+      deadline,
+      aborted: false,
+      advanced: true,
+      nodes: 0,
+    };
+    let iterBestMove = orderedMoves[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    const moveScores: { move: { row: number; col: number }; score: number }[] = [];
+
+    for (const m of orderedMoves) {
+      const flipped = getFlippedStones(state.board, m.row, m.col, bot.color);
+      const nextBoard = applyMoveToBoard(state.board, m.row, m.col, bot.color, flipped);
+      const score = reversiMinimax(nextBoard, depth - 1, alpha, Infinity, oppColor, bot.color, false, ctx);
+      if (ctx.aborted) break;
+      moveScores.push({ move: m, score });
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBestMove = m;
+      }
+      if (score > alpha) alpha = score;
+    }
+
+    if (!ctx.aborted) {
+      bestMove = iterBestMove;
+      orderedMoves = moveScores.sort((a, b) => b.score - a.score).map((x) => x.move);
+      if (iterBestScore >= 40000) break;
+    } else {
+      break;
+    }
   }
 
   return { type: 'place', payload: bestMove };

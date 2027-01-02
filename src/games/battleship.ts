@@ -1,4 +1,4 @@
-import type { BattleshipRules, PlayerInfo } from '../types/game';
+import type { BattleshipRules, CpuDifficulty, PlayerInfo } from '../types/game';
 
 export type ShotCell = 'hit' | 'miss' | null;
 
@@ -445,7 +445,8 @@ export function applyBattleshipAction(
 }
 
 export function computeBattleshipBotAction(
-  state: BattleshipInternalState
+  state: BattleshipInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
@@ -463,91 +464,261 @@ export function computeBattleshipBotAction(
   const n = state.rules.boardSize;
   const shots = target.shotsReceived;
 
-  // 撃沈済み艦のマスを除外した「未撃沈の命中マス」を抽出
+  // 公正な公開情報のみ使用: 撃沈済み艦のマスと、未撃沈艦の「長さ一覧」のみ取得（未撃沈艦の座標は絶対に参照しない）
   const sunkSet = new Set<string>();
+  const remainingLengths: number[] = [];
   for (const s of target.ships) {
     if (s.sunk) {
       for (const c of getShipCells(s)) {
         sunkSet.add(`${c.row},${c.col}`);
       }
+    } else {
+      remainingLengths.push(s.length);
     }
   }
+  const minShipLen = remainingLengths.length > 0 ? Math.min(...remainingLengths) : 2;
 
   const activeHits: { row: number; col: number }[] = [];
+  const activeHitSet = new Set<string>();
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
       if (shots[r][c] === 'hit' && !sunkSet.has(`${r},${c}`)) {
         activeHits.push({ row: r, col: c });
+        activeHitSet.add(`${r},${c}`);
       }
     }
   }
 
-  // ターゲットモード: 未撃沈の命中マスがある場合、直線方向や隣接4方向を優先攻撃
-  if (activeHits.length > 0) {
-    const lineCandidates: { row: number; col: number }[] = [];
-    const adjCandidates: { row: number; col: number }[] = [];
-
-    const addIfValid = (list: { row: number; col: number }[], r: number, c: number) => {
-      if (r >= 0 && r < n && c >= 0 && c < n && shots[r][c] === null) {
-        if (!list.some((x) => x.row === r && x.col === c)) {
-          list.push({ row: r, col: c });
+  // ===== NORMAL: 単純4方向ターゲット（延長なし）+ 純ランダムハント（市松なし） =====
+  if (difficulty === 'normal') {
+    if (activeHits.length > 0) {
+      const adj: { row: number; col: number }[] = [];
+      const seen = new Set<string>();
+      for (const h of activeHits) {
+        const neighbors = [
+          { row: h.row - 1, col: h.col },
+          { row: h.row + 1, col: h.col },
+          { row: h.row, col: h.col - 1 },
+          { row: h.row, col: h.col + 1 },
+        ];
+        for (const nb of neighbors) {
+          if (nb.row >= 0 && nb.row < n && nb.col >= 0 && nb.col < n && shots[nb.row][nb.col] === null) {
+            const key = `${nb.row},${nb.col}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              adj.push(nb);
+            }
+          }
         }
       }
+      if (adj.length > 0) {
+        return { type: 'fire', payload: adj[Math.floor(Math.random() * adj.length)] };
+      }
+    }
+
+    const unshot: { row: number; col: number }[] = [];
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (shots[r][c] === null) unshot.push({ row: r, col: c });
+      }
+    }
+    if (unshot.length === 0) return null;
+    return { type: 'fire', payload: unshot[Math.floor(Math.random() * unshot.length)] };
+  }
+
+  // ===== STRONG: 最小未撃沈艦長ベースのパリティ探索 + 開放方向優先の直線延長 =====
+  if (difficulty === 'strong') {
+    const countOpenRay = (r: number, c: number, dr: number, dc: number): number => {
+      let open = 0;
+      let nr = r;
+      let nc = c;
+      while (nr >= 0 && nr < n && nc >= 0 && nc < n && shots[nr][nc] === null) {
+        open++;
+        nr += dr;
+        nc += dc;
+      }
+      return open;
     };
 
-    // 同じ行・列に並ぶ命中があれば延長線上を最優先
-    if (activeHits.length >= 2) {
-      for (const h of activeHits) {
-        const hasHorizNeighbor = activeHits.some(
-          (o) => o.row === h.row && Math.abs(o.col - h.col) === 1
-        );
-        const hasVertNeighbor = activeHits.some(
-          (o) => o.col === h.col && Math.abs(o.row - h.row) === 1
-        );
-        if (hasHorizNeighbor) {
-          addIfValid(lineCandidates, h.row, h.col - 1);
-          addIfValid(lineCandidates, h.row, h.col + 1);
+    if (activeHits.length > 0) {
+      const lineScored: { row: number; col: number; open: number }[] = [];
+      const seenLine = new Set<string>();
+
+      const addLineCand = (r: number, c: number, dr: number, dc: number) => {
+        if (r < 0 || r >= n || c < 0 || c >= n || shots[r][c] !== null) return;
+        const key = `${r},${c}`;
+        if (seenLine.has(key)) return;
+        seenLine.add(key);
+        lineScored.push({ row: r, col: c, open: countOpenRay(r, c, dr, dc) });
+      };
+
+      if (activeHits.length >= 2) {
+        for (const h of activeHits) {
+          const hasHoriz = activeHits.some((o) => o.row === h.row && Math.abs(o.col - h.col) === 1);
+          const hasVert = activeHits.some((o) => o.col === h.col && Math.abs(o.row - h.row) === 1);
+          if (hasHoriz) {
+            addLineCand(h.row, h.col - 1, 0, -1);
+            addLineCand(h.row, h.col + 1, 0, 1);
+          }
+          if (hasVert) {
+            addLineCand(h.row - 1, h.col, -1, 0);
+            addLineCand(h.row + 1, h.col, 1, 0);
+          }
         }
-        if (hasVertNeighbor) {
-          addIfValid(lineCandidates, h.row - 1, h.col);
-          addIfValid(lineCandidates, h.row + 1, h.col);
+      }
+
+      if (lineScored.length > 0) {
+        const maxOpen = Math.max(...lineScored.map((x) => x.open));
+        const bestLines = lineScored.filter((x) => x.open >= maxOpen);
+        const pick = bestLines[Math.floor(Math.random() * bestLines.length)];
+        return { type: 'fire', payload: { row: pick.row, col: pick.col } };
+      }
+
+      // 単発命中: 周囲4方向のうち開放スペースが広い方向を優先
+      const adjScored: { row: number; col: number; open: number }[] = [];
+      const seenAdj = new Set<string>();
+      const dirs: [number, number][] = [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ];
+      for (const h of activeHits) {
+        for (const [dr, dc] of dirs) {
+          const nr = h.row + dr;
+          const nc = h.col + dc;
+          if (nr < 0 || nr >= n || nc < 0 || nc >= n || shots[nr][nc] !== null) continue;
+          const key = `${nr},${nc}`;
+          if (seenAdj.has(key)) continue;
+          seenAdj.add(key);
+          const openForward = countOpenRay(nr, nc, dr, dc);
+          const openOpposite = countOpenRay(h.row - dr, h.col - dc, -dr, -dc);
+          adjScored.push({ row: nr, col: nc, open: openForward * 2 + openOpposite });
+        }
+      }
+      if (adjScored.length > 0) {
+        const maxOpen = Math.max(...adjScored.map((x) => x.open));
+        const bestAdj = adjScored.filter((x) => x.open >= maxOpen - 1);
+        const pick = bestAdj[Math.floor(Math.random() * bestAdj.length)];
+        return { type: 'fire', payload: { row: pick.row, col: pick.col } };
+      }
+    }
+
+    // 最小未撃沈艦長によるパリティ探索
+    const parityFit: { row: number; col: number }[] = [];
+    const parityAny: { row: number; col: number }[] = [];
+    const rest: { row: number; col: number }[] = [];
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (shots[r][c] !== null) continue;
+        if ((r + c) % minShipLen === 0) {
+          parityAny.push({ row: r, col: c });
+          const hSpace =
+            countOpenRay(r, c - 1, 0, -1) + 1 + countOpenRay(r, c + 1, 0, 1);
+          const vSpace =
+            countOpenRay(r - 1, c, -1, 0) + 1 + countOpenRay(r + 1, c, 1, 0);
+          if (hSpace >= minShipLen || vSpace >= minShipLen) {
+            parityFit.push({ row: r, col: c });
+          }
+        } else {
+          rest.push({ row: r, col: c });
         }
       }
     }
 
-    if (lineCandidates.length > 0) {
-      const pick = lineCandidates[Math.floor(Math.random() * lineCandidates.length)];
-      return { type: 'fire', payload: pick };
+    const pool = parityFit.length > 0 ? parityFit : parityAny.length > 0 ? parityAny : rest;
+    if (pool.length === 0) return null;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    return { type: 'fire', payload: pick };
+  }
+
+  // ===== STRONGEST: 全未撃沈艦長の合法配置に基づく公正な確率密度ヒートマップ =====
+  const density: number[][] = Array.from({ length: n }, () => Array<number>(n).fill(0));
+  const hasActiveHits = activeHits.length > 0;
+
+  for (const len of remainingLengths) {
+    // 横配置
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c <= n - len; c++) {
+        let valid = true;
+        let hitsCovered = 0;
+        for (let k = 0; k < len; k++) {
+          const cell = shots[r][c + k];
+          if (cell === 'miss' || sunkSet.has(`${r},${c + k}`)) {
+            valid = false;
+            break;
+          }
+          if (activeHitSet.has(`${r},${c + k}`)) {
+            hitsCovered++;
+          }
+        }
+        if (!valid) continue;
+
+        const weight = hasActiveHits
+          ? hitsCovered > 0
+            ? Math.pow(24, hitsCovered)
+            : 0.001
+          : 1;
+        for (let k = 0; k < len; k++) {
+          if (shots[r][c + k] === null) {
+            density[r][c + k] += weight;
+          }
+        }
+      }
     }
 
-    for (const h of activeHits) {
-      addIfValid(adjCandidates, h.row - 1, h.col);
-      addIfValid(adjCandidates, h.row + 1, h.col);
-      addIfValid(adjCandidates, h.row, h.col - 1);
-      addIfValid(adjCandidates, h.row, h.col + 1);
-    }
+    // 縦配置
+    for (let r = 0; r <= n - len; r++) {
+      for (let c = 0; c < n; c++) {
+        let valid = true;
+        let hitsCovered = 0;
+        for (let k = 0; k < len; k++) {
+          const cell = shots[r + k][c];
+          if (cell === 'miss' || sunkSet.has(`${r + k},${c}`)) {
+            valid = false;
+            break;
+          }
+          if (activeHitSet.has(`${r + k},${c}`)) {
+            hitsCovered++;
+          }
+        }
+        if (!valid) continue;
 
-    if (adjCandidates.length > 0) {
-      const pick = adjCandidates[Math.floor(Math.random() * adjCandidates.length)];
-      return { type: 'fire', payload: pick };
+        const weight = hasActiveHits
+          ? hitsCovered > 0
+            ? Math.pow(24, hitsCovered)
+            : 0.001
+          : 1;
+        for (let k = 0; k < len; k++) {
+          if (shots[r + k][c] === null) {
+            density[r + k][c] += weight;
+          }
+        }
+      }
     }
   }
 
-  // ハンターモード: チェッカーボード（市松模様）を優先
-  const checker: { row: number; col: number }[] = [];
-  const rest: { row: number; col: number }[] = [];
+  let bestScore = -1;
+  let bestCells: { row: number; col: number }[] = [];
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
-      if (shots[r][c] === null) {
-        if ((r + c) % 2 === 0) checker.push({ row: r, col: c });
-        else rest.push({ row: r, col: c });
+      if (shots[r][c] !== null) continue;
+      let val = density[r][c];
+      // ハント時はパリティ微加点で同密度の探索効率を最大化
+      if (!hasActiveHits && (r + c) % minShipLen === 0) {
+        val *= 1.06;
+      }
+      if (val > bestScore + 1e-9) {
+        bestScore = val;
+        bestCells = [{ row: r, col: c }];
+      } else if (Math.abs(val - bestScore) <= 1e-9) {
+        bestCells.push({ row: r, col: c });
       }
     }
   }
 
-  const pool = checker.length > 0 ? checker : rest;
-  if (pool.length === 0) return null;
-  const pick = pool[Math.floor(Math.random() * pool.length)];
+  if (bestCells.length === 0) return null;
+  const pick = bestCells[Math.floor(Math.random() * bestCells.length)];
   return { type: 'fire', payload: pick };
 }
 

@@ -1,6 +1,7 @@
 import { type Card, type Suit, formatCardShort } from '../types/card';
-import type { MemoryRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, MemoryRules, PlayerInfo } from '../types/game';
 import { shuffle } from '../utils/deck';
+import { byDifficulty } from './botUtils';
 
 export interface MemoryTile {
   index: number;
@@ -210,7 +211,10 @@ export function applyMemoryAction(
   return { state, error: '不明なアクションです' };
 }
 
-export function computeMemoryBotAction(state: MemoryInternalState): { type: string; payload?: unknown } | null {
+export function computeMemoryBotAction(
+  state: MemoryInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
   if (state.awaitingReset) return null;
   const available = state.tiles.filter((t) => t.matchedBy === null && !state.flippedIndices.includes(t.index));
   if (available.length === 0) return null;
@@ -218,11 +222,14 @@ export function computeMemoryBotAction(state: MemoryInternalState): { type: stri
   const seenList = state.seenIndices ?? [];
   const seenSet = new Set(seenList);
 
-  // 公開されたことのある未成立タイルを記憶（直近16枚は100%記憶、それ以前も85%の高確率で記憶）
-  const recentCutoff = Math.max(0, seenList.length - 16);
+  // 難易度ごとの記憶容量・過去記憶の想起率
+  const recentWindow = byDifficulty(difficulty, 5, 12, seenList.length);
+  const olderRecallProb = byDifficulty(difficulty, 0.35, 0.75, 1.0);
+  const recentCutoff = Math.max(0, seenList.length - recentWindow);
+
   const rememberedIndices = new Set<number>();
   seenList.forEach((idx, pos) => {
-    if (pos >= recentCutoff || Math.random() < 0.85) {
+    if (pos >= recentCutoff || Math.random() < olderRecallProb) {
       rememberedIndices.add(idx);
     }
   });
@@ -243,7 +250,14 @@ export function computeMemoryBotAction(state: MemoryInternalState): { type: stri
         return { type: 'flip', payload: { index: list[0].index } };
       }
     }
-    // 既知ペアがなければ、まだ誰も開けていない未知のタイルを開拓（既知の単体タイルを1枚目に開けると情報が増えないため）
+
+    // normal は時々既知のハズレ札をうっかりめくり直すことがある
+    if (difficulty === 'normal' && unseenAvailable.length > 0 && Math.random() < 0.28) {
+      const pick = available[Math.floor(Math.random() * available.length)];
+      return { type: 'flip', payload: { index: pick.index } };
+    }
+
+    // strong / strongest は既知ペアがなければ必ず未知のタイルを開拓
     const pool = unseenAvailable.length > 0 ? unseenAvailable : available;
     const pick = pool[Math.floor(Math.random() * pool.length)];
     return { type: 'flip', payload: { index: pick.index } };
@@ -257,8 +271,30 @@ export function computeMemoryBotAction(state: MemoryInternalState): { type: stri
       if (match) {
         return { type: 'flip', payload: { index: match.index } };
       }
+
+      if (difficulty === 'strongest') {
+        // 数学的確定：未公開が残り1枚だけで既知札に一致がないなら、その最後の1枚が100%ペア相手
+        if (unseenAvailable.length === 1) {
+          return { type: 'flip', payload: { index: unseenAvailable[0].index } };
+        }
+        // 情報漏洩防止（アンチリーク戦術）：1枚目のペアが記憶にない時は、
+        // 新しい未知タイルを相手に公開する代わりに「既に判明している不一致タイル」をめくって情報アドバンテージを守る
+        const knownNonMatching = rememberedAvailable.filter(
+          (t) => t.card.rank !== firstTile.card.rank
+        );
+        if (knownNonMatching.length > 0) {
+          const pick = knownNonMatching[Math.floor(Math.random() * knownNonMatching.length)];
+          return { type: 'flip', payload: { index: pick.index } };
+        }
+      }
     }
-    // 記憶になければ、ハズレと分かっている既知タイルを避けて未知タイルをめくる
+
+    // normal は記憶にない時に時々既知の不一致タイルを混ぜて探索する
+    if (difficulty === 'normal' && unseenAvailable.length > 0 && Math.random() < 0.28) {
+      const pick = available[Math.floor(Math.random() * available.length)];
+      return { type: 'flip', payload: { index: pick.index } };
+    }
+
     const pool = unseenAvailable.length > 0 ? unseenAvailable : available;
     const pick = pool[Math.floor(Math.random() * pool.length)];
     return { type: 'flip', payload: { index: pick.index } };

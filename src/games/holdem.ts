@@ -1,5 +1,5 @@
 import type { Card } from '../types/card';
-import type { HoldemRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, HoldemRules, PlayerInfo } from '../types/game';
 import { createDeck, shuffle } from '../utils/deck';
 import { type EvaluatedPokerHand, evaluatePokerHand } from './poker';
 
@@ -354,24 +354,64 @@ export function applyHoldemAction(
   };
 }
 
+function holdemRankVal(r: number): number {
+  return r === 1 ? 14 : r;
+}
+
+/**
+ * 2枚ハンドのプリフロップ強度スコア (0..1)
+ * レイズ・大ベットに直面した際の相手レンジ重み付けサンプリングに使用
+ */
+function preflopHandStrength(c1: Card, c2: Card): number {
+  const r1 = holdemRankVal(c1.rank);
+  const r2 = holdemRankVal(c2.rank);
+  const hi = Math.max(r1, r2);
+  const lo = Math.min(r1, r2);
+  const suited = c1.suit === c2.suit;
+
+  if (hi === lo) {
+    // Pocket pairs: 22 (~0.52) .. AA (1.0)
+    return Math.min(1, 0.48 + ((hi - 2) / 12) * 0.52);
+  }
+  const gap = hi - lo;
+  let score = (hi * 1.45 + lo * 0.75) / 30; // ~0.22 .. 0.96
+  if (suited) score += 0.08;
+  if (gap === 1) score += 0.05;
+  else if (gap === 2) score += 0.02;
+  else if (gap >= 5) score -= 0.06;
+  if (hi === 14 && lo >= 10) score += 0.08;
+  return Math.max(0.05, Math.min(0.95, score));
+}
+
 function estimateHoldemEquity(
   holeCards: Card[],
   communityCards: Card[],
   activeOpponents: number,
-  iterations = 44
+  iterations = 44,
+  oppRangeTightness = 0
 ): number {
   if (holeCards.length < 2) return 0.5;
   const oppCount = Math.max(1, activeOpponents);
-  const knownIds = new Set<string>([...holeCards.map((c) => c.id), ...communityCards.map((c) => c.id)]);
+  const knownIds = new Set<string>([
+    ...holeCards.map((c) => c.id),
+    ...communityCards.map((c) => c.id),
+  ]);
   const unknownPool = createDeck(0).filter((c) => !knownIds.has(c.id));
   const neededBoard = Math.max(0, 5 - communityCards.length);
   const totalNeeded = neededBoard + oppCount * 2;
+  const startTime = Date.now();
+  const timeBudgetMs = 85;
 
   let equitySum = 0;
+  let completed = 0;
 
   for (let iter = 0; iter < iterations; iter++) {
-    // 必要な枚数だけ部分Fisher-Yatesシャッフルで高速抽出
-    for (let i = 0; i < totalNeeded; i++) {
+    if (iter > 0 && iter % 16 === 0 && Date.now() - startTime > timeBudgetMs) {
+      break;
+    }
+
+    // ボード残り枚数分を部分シャッフルで抽出
+    for (let i = 0; i < neededBoard; i++) {
       const r = i + Math.floor(Math.random() * (unknownPool.length - i));
       const tmp = unknownPool[i];
       unknownPool[i] = unknownPool[r];
@@ -385,11 +425,66 @@ function estimateHoldemEquity(
     const myEval = evaluateBestSeven([...holeCards, ...simBoard]);
     const myScore = myEval ? myEval.score : 0;
 
+    // 相手ハンドを抽出（oppRangeTightness > 0 なら強いレンジ寄りにリジェクションサンプリング）
+    let cursor = neededBoard;
     let bestOppScore = -1;
     let tieCount = 1;
+
     for (let o = 0; o < oppCount; o++) {
-      const offset = neededBoard + o * 2;
-      const oppHole = [unknownPool[offset], unknownPool[offset + 1]];
+      const remaining = unknownPool.length - cursor;
+      if (remaining < 2) break;
+
+      let chosenA = cursor;
+      let chosenB = cursor + 1;
+      const tries = oppRangeTightness > 0 && o === 0 ? 3 : oppRangeTightness > 0.35 ? 2 : 1;
+
+      if (tries === 1) {
+        const r1 = cursor + Math.floor(Math.random() * remaining);
+        const t1 = unknownPool[cursor];
+        unknownPool[cursor] = unknownPool[r1];
+        unknownPool[r1] = t1;
+
+        const r2 = cursor + 1 + Math.floor(Math.random() * (remaining - 1));
+        const t2 = unknownPool[cursor + 1];
+        unknownPool[cursor + 1] = unknownPool[r2];
+        unknownPool[r2] = t2;
+      } else {
+        let bestS = -1;
+        let bestPairA = cursor;
+        let bestPairB = cursor + 1;
+        const minThreshold = 0.28 + oppRangeTightness * 0.42;
+
+        for (let attempt = 0; attempt < tries; attempt++) {
+          const i1 = cursor + Math.floor(Math.random() * remaining);
+          let i2 = cursor + Math.floor(Math.random() * (remaining - 1));
+          if (i2 >= i1) i2 += 1;
+          const s = preflopHandStrength(unknownPool[i1], unknownPool[i2]);
+          if (s > bestS) {
+            bestS = s;
+            bestPairA = i1;
+            bestPairB = i2;
+          }
+          if (s >= minThreshold) {
+            bestPairA = i1;
+            bestPairB = i2;
+            break;
+          }
+        }
+        chosenA = bestPairA;
+        chosenB = bestPairB;
+
+        // 選んだ2枚を cursor, cursor+1 へスワップ（インデックス衝突を回避）
+        const cardA = unknownPool[chosenA];
+        const cardB = unknownPool[chosenB];
+        unknownPool[chosenA] = unknownPool[cursor];
+        unknownPool[cursor] = cardA;
+        if (chosenB === cursor) chosenB = chosenA;
+        unknownPool[chosenB] = unknownPool[cursor + 1];
+        unknownPool[cursor + 1] = cardB;
+      }
+
+      const oppHole = [unknownPool[cursor], unknownPool[cursor + 1]];
+      cursor += 2;
       const oppEval = evaluateBestSeven([...oppHole, ...simBoard]);
       const oppScore = oppEval ? oppEval.score : 0;
       if (oppScore > bestOppScore) {
@@ -400,17 +495,149 @@ function estimateHoldemEquity(
       }
     }
 
-    if (myScore > bestOppScore) {
-      equitySum += 1;
-    } else if (myScore === bestOppScore) {
-      equitySum += 1 / tieCount;
+    if (totalNeeded > 0) {
+      if (myScore > bestOppScore) {
+        equitySum += 1;
+      } else if (myScore === bestOppScore) {
+        equitySum += 1 / tieCount;
+      }
+    }
+    completed += 1;
+  }
+
+  return completed > 0 ? equitySum / completed : 0.5;
+}
+
+interface HoldemBoardAnalysis {
+  hasFlushDraw: boolean;
+  hasNutFlushDraw: boolean;
+  hasOESD: boolean;
+  hasGutshot: boolean;
+  hasFlushBlocker: boolean;
+  boardPaired: boolean;
+  boardWet: boolean;
+}
+
+function analyzeHoldemBoardAndDraws(
+  holeCards: Card[],
+  communityCards: Card[]
+): HoldemBoardAnalysis {
+  const result: HoldemBoardAnalysis = {
+    hasFlushDraw: false,
+    hasNutFlushDraw: false,
+    hasOESD: false,
+    hasGutshot: false,
+    hasFlushBlocker: false,
+    boardPaired: false,
+    boardWet: false,
+  };
+  if (communityCards.length < 3 || holeCards.length < 2) return result;
+
+  const all = [...holeCards, ...communityCards];
+  const boardRankCounts = new Map<number, number>();
+  const boardSuitCounts = new Map<Card['suit'], number>();
+  for (const c of communityCards) {
+    boardRankCounts.set(c.rank, (boardRankCounts.get(c.rank) ?? 0) + 1);
+    boardSuitCounts.set(c.suit, (boardSuitCounts.get(c.suit) ?? 0) + 1);
+  }
+  result.boardPaired = Array.from(boardRankCounts.values()).some((cnt) => cnt >= 2);
+
+  // フラッシュドロー＆リバーのフラッシュブロッカー判定
+  const allSuitCounts = new Map<Card['suit'], Card[]>();
+  for (const c of all) {
+    const list = allSuitCounts.get(c.suit) ?? [];
+    list.push(c);
+    allSuitCounts.set(c.suit, list);
+  }
+  for (const [suit, list] of allSuitCounts.entries()) {
+    const holeInSuit = holeCards.filter((c) => c.suit === suit);
+    if (communityCards.length < 5 && list.length === 4 && holeInSuit.length >= 1) {
+      result.hasFlushDraw = true;
+      if (holeInSuit.some((c) => c.rank === 1)) {
+        result.hasNutFlushDraw = true;
+      }
+    }
+    const boardSuitCnt = boardSuitCounts.get(suit) ?? 0;
+    if (boardSuitCnt >= 3 && list.length === 4 && holeInSuit.some((c) => c.rank === 1 || c.rank === 13)) {
+      result.hasFlushBlocker = true;
     }
   }
 
-  return equitySum / iterations;
+  // ボードのウェットさ（2枚同スート以上、または近接ランク多い）
+  const maxBoardSuit = Math.max(0, ...Array.from(boardSuitCounts.values()));
+  const boardVals = Array.from(new Set(communityCards.map((c) => holdemRankVal(c.rank)))).sort(
+    (a, b) => a - b
+  );
+  let closePairs = 0;
+  for (let i = 1; i < boardVals.length; i++) {
+    if (boardVals[i] - boardVals[i - 1] <= 2) closePairs++;
+  }
+  result.boardWet = maxBoardSuit >= 2 && closePairs >= 1;
+
+  // 4枚ストレートドロー（フロップ・ターンのみ）
+  if (communityCards.length < 5) {
+    const holeVals = new Set<number>();
+    for (const c of holeCards) {
+      holeVals.add(holdemRankVal(c.rank));
+      if (c.rank === 1) holeVals.add(1);
+    }
+    const allVals = new Set<number>();
+    for (const c of all) {
+      allVals.add(holdemRankVal(c.rank));
+      if (c.rank === 1) allVals.add(1);
+    }
+    for (let start = 1; start <= 10; start++) {
+      let count = 0;
+      let usesHole = false;
+      for (let v = start; v < start + 5; v++) {
+        if (allVals.has(v)) {
+          count++;
+          if (holeVals.has(v)) usesHole = true;
+        }
+      }
+      if (count === 4 && usesHole) {
+        // 4連続かつ端が開いている（例: 5-6-7-8）ならOESD
+        const consecutiveMiddle =
+          allVals.has(start + 1) &&
+          allVals.has(start + 2) &&
+          allVals.has(start + 3) &&
+          ((allVals.has(start) && start >= 2) || (allVals.has(start + 4) && start + 4 <= 13));
+        if (consecutiveMiddle) {
+          result.hasOESD = true;
+        } else {
+          result.hasGutshot = true;
+        }
+      }
+    }
+  }
+
+  return result;
 }
 
-export function computeHoldemBotAction(state: HoldemInternalState): { type: string; payload?: unknown } | null {
+/**
+ * ディーラーボタンからの相対ポジションスコア (0 = アーリー/OOP, 1 = ボタン/IP)
+ */
+function getHoldemPositionScore(state: HoldemInternalState): number {
+  const n = state.players.length;
+  if (n <= 2) {
+    return state.turnIndex === state.dealerIndex ? 1 : 0;
+  }
+  const activeIndices: number[] = [];
+  for (let step = 1; step <= n; step++) {
+    const idx = (state.dealerIndex + step) % n;
+    if (!state.players[idx].folded) {
+      activeIndices.push(idx);
+    }
+  }
+  const pos = activeIndices.indexOf(state.turnIndex);
+  if (pos < 0 || activeIndices.length <= 1) return 0.5;
+  return pos / (activeIndices.length - 1);
+}
+
+export function computeHoldemBotAction(
+  state: HoldemInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
   if (state.subPhase === 'showdown') return null;
   const bot = state.players[state.turnIndex];
   const bb = Math.max(5, state.rules.bigBlind);
@@ -423,36 +650,259 @@ export function computeHoldemBotAction(state: HoldemInternalState): { type: stri
     return { type: 'call' };
   }
 
-  const equity = estimateHoldemEquity(bot.holeCards, state.communityCards, activeOpponents, 44);
-  const fairShare = 1 / (activeOpponents + 1);
-  const relativeStrength = equity / fairShare; // 1.0 = 平均的, 1.4+ = 有利, 1.75+ = 圧倒的
-  const potOdds = toCall > 0 ? toCall / (state.pot + toCall) : 0;
-
   const snapBet = (raw: number) => {
     const step = Math.max(5, Math.floor(bb / 2));
     const snapped = Math.round(raw / step) * step;
     return Math.max(bb, Math.min(bot.chips - toCall, snapped));
   };
 
-  // チェック可能な場面 (toCall === 0)
+  // 難易度別MC反復回数 & 相手レンジ重み付け
+  const iterations = difficulty === 'strongest' ? 110 : difficulty === 'strong' ? 50 : 14;
+  let oppRangeTightness = 0;
+  if (difficulty === 'strongest') {
+    const facingRaise =
+      (state.subPhase === 'preflop' && state.highestBet > bb * 1.5) ||
+      (state.subPhase !== 'preflop' && toCall > 0);
+    if (facingRaise) {
+      const pressure = Math.min(1, toCall / Math.max(1, state.pot));
+      oppRangeTightness = Math.min(0.75, 0.25 + pressure * 0.45);
+    }
+  }
+
+  const equity = estimateHoldemEquity(
+    bot.holeCards,
+    state.communityCards,
+    activeOpponents,
+    iterations,
+    oppRangeTightness
+  );
+  const fairShare = 1 / (activeOpponents + 1);
+  const relativeStrength = equity / fairShare; // 1.0 = 平均的, 1.4+ = 有利, 1.75+ = 圧倒的
+  const potOdds = toCall > 0 ? toCall / (state.pot + toCall) : 0;
+
+  // === NORMAL: 低MC・ルーズなプリフロップコール/リンプ・リレイズやブラフが少ない ===
+  if (difficulty === 'normal') {
+    if (toCall === 0) {
+      if (bot.chips < bb) return { type: 'call' };
+      if (equity >= 0.74 || relativeStrength >= 1.72) {
+        return { type: 'raise', payload: { amount: snapBet(state.pot * 0.55) } };
+      }
+      if (relativeStrength >= 1.38 && Math.random() < 0.55) {
+        return { type: 'raise', payload: { amount: snapBet(bb * 2) } };
+      }
+      if (state.subPhase === 'flop' && relativeStrength >= 1.0 && Math.random() < 0.06) {
+        return { type: 'raise', payload: { amount: snapBet(bb) } };
+      }
+      return { type: 'call' };
+    }
+
+    // プリフロップはルーズにリンプ・コール
+    if (state.subPhase === 'preflop' && toCall <= bb * 2) {
+      if (relativeStrength >= 1.65 && bot.chips >= toCall + bb * 2 && Math.random() < 0.5) {
+        return { type: 'raise', payload: { amount: snapBet(bb * 2) } };
+      }
+      if (relativeStrength >= 0.62 || toCall <= bb) {
+        return { type: 'call' };
+      }
+      return { type: 'fold' };
+    }
+
+    if (
+      (equity >= 0.80 || relativeStrength >= 1.95) &&
+      bot.chips > toCall + bb &&
+      state.highestBet < state.rules.startChips * 0.45 &&
+      Math.random() < 0.45
+    ) {
+      return { type: 'raise', payload: { amount: snapBet(bb * 2) } };
+    }
+
+    if (equity + 0.08 >= potOdds && relativeStrength >= 0.72) {
+      return { type: 'call' };
+    }
+    if (toCall <= bb && relativeStrength >= 0.68) {
+      return { type: 'call' };
+    }
+    return { type: 'fold' };
+  }
+
+  // === STRONGEST: レンジ推定・ポジション・ドローセミブラフ・SPRコントロール・ポラライズドリバー ===
+  if (difficulty === 'strongest') {
+    const pos = getHoldemPositionScore(state); // 0..1 (1 = BTN/IP)
+    const board = analyzeHoldemBoardAndDraws(bot.holeCards, state.communityCards);
+    const spr = bot.chips / Math.max(1, state.pot);
+    const hasStrongDraw = board.hasFlushDraw || board.hasOESD;
+    const hasComboDraw = board.hasFlushDraw && (board.hasOESD || board.hasGutshot);
+
+    // チェック可能な場面 (toCall === 0)
+    if (toCall === 0) {
+      if (bot.chips < bb) return { type: 'call' };
+
+      // プリフロップのBBチェック選択肢：ポジション関係なく強い手ならアイソレーションレイズ
+      if (state.subPhase === 'preflop') {
+        if (relativeStrength >= 1.38) {
+          return { type: 'raise', payload: { amount: snapBet(bb * (2.5 + activeOpponents * 0.5)) } };
+        }
+        return { type: 'call' };
+      }
+
+      // リバー：ポラライズド戦略（強いバリューは大きく、中堅ハンドはチェックバック、ブロッカー付きミスドローでブラフ）
+      if (state.subPhase === 'river') {
+        if (equity >= 0.72 || relativeStrength >= 1.65) {
+          const mult = equity >= 0.85 ? 0.9 : 0.7;
+          return { type: 'raise', payload: { amount: snapBet(state.pot * mult) } };
+        }
+        if (equity >= 0.56 && relativeStrength >= 1.25 && pos >= 0.6) {
+          // インポジションの薄いバリュー
+          return { type: 'raise', payload: { amount: snapBet(state.pot * 0.45) } };
+        }
+        // ポラライズド・ブロッカーブラフ（ショーダウン価値が低く、フラッシュブロッカー持ちまたはIP）
+        const blockerBluffChance = board.hasFlushBlocker ? 0.34 : pos >= 0.7 ? 0.16 : 0.06;
+        if (equity < 0.28 && activeOpponents <= 2 && Math.random() < blockerBluffChance) {
+          return { type: 'raise', payload: { amount: snapBet(state.pot * 0.75) } };
+        }
+        return { type: 'call' };
+      }
+
+      // フロップ・ターン：低SPRなら中強ハンドでもコミット、高SPRならポットコントロール
+      if (spr <= 2.5 && (equity >= 0.58 || relativeStrength >= 1.35)) {
+        return { type: 'raise', payload: { amount: snapBet(Math.max(state.pot * 0.8, bot.chips)) } };
+      }
+
+      // 強いバリュー（ウェットボードではプロテクションのため大きめ）
+      if (equity >= 0.70 || relativeStrength >= 1.60) {
+        const mult = board.boardWet ? 0.75 : 0.58;
+        return { type: 'raise', payload: { amount: snapBet(state.pot * mult) } };
+      }
+
+      // 中堅ハンド：高SPRかつOOPではチェックしてポットコントロール
+      if (relativeStrength >= 1.26) {
+        if (spr > 6 && pos < 0.4 && equity < 0.64) {
+          return { type: 'call' };
+        }
+        return { type: 'raise', payload: { amount: snapBet(state.pot * (board.boardWet ? 0.6 : 0.48)) } };
+      }
+
+      // コンボドロー／フラッシュドロー／OESDによる積極的セミブラフ
+      if (hasComboDraw && Math.random() < 0.82) {
+        return { type: 'raise', payload: { amount: snapBet(state.pot * 0.68) } };
+      }
+      if (hasStrongDraw && (pos >= 0.5 || activeOpponents <= 2) && Math.random() < 0.58) {
+        return { type: 'raise', payload: { amount: snapBet(state.pot * 0.55) } };
+      }
+
+      // ドライボードでのIP C-bet
+      if (state.subPhase === 'flop' && pos >= 0.65 && !board.boardWet && activeOpponents <= 2 && Math.random() < 0.35) {
+        return { type: 'raise', payload: { amount: snapBet(state.pot * 0.38) } };
+      }
+
+      return { type: 'call' };
+    }
+
+    // ベット・レイズに直面 (toCall > 0)
+    // 1. プリフロップ：ポジション考慮（アーリーはタイト、CO/BTNでは広くスチール＆3ベット）
+    if (state.subPhase === 'preflop') {
+      const posShift = (0.5 - pos) * 0.22; // アーリー +0.11（厳格）, BTN -0.11（広め）
+      const unopenedOrLimped = state.highestBet <= bb;
+
+      if (unopenedOrLimped) {
+        // オープンレイズ / レイトポジションスチール
+        if (relativeStrength >= 1.28 + posShift && bot.chips >= toCall + bb * 2) {
+          const openSize = pos >= 0.75 ? bb * 2.5 : bb * 3;
+          return { type: 'raise', payload: { amount: snapBet(openSize) } };
+        }
+        // SB補完やBTNのディフェンスコール
+        if (relativeStrength >= 0.84 + posShift || (toCall <= Math.floor(bb / 2) && relativeStrength >= 0.72)) {
+          return { type: 'call' };
+        }
+        return { type: 'fold' };
+      }
+
+      // プリフロップのレイズに直面：3ベット判定
+      if (
+        (relativeStrength >= 1.62 + posShift * 0.6 || equity >= 0.66) &&
+        bot.chips > toCall + bb * 2 &&
+        state.highestBet < state.rules.startChips * 0.5
+      ) {
+        const threeBet = snapBet(Math.max(bb * 3, (state.pot + toCall) * 0.75));
+        return { type: 'raise', payload: { amount: threeBet } };
+      }
+
+      // ポットオッズ + インプライドオッズ判定
+      const pfImplied = spr >= 5 ? 0.06 : 0.02;
+      if (equity + pfImplied >= potOdds && relativeStrength >= 0.90 + posShift * 0.5) {
+        return { type: 'call' };
+      }
+      return { type: 'fold' };
+    }
+
+    // 2. ポストフロップのレイズ・リレイズ判定
+    if (
+      (equity >= 0.74 || relativeStrength >= 1.72) &&
+      bot.chips > toCall + bb &&
+      state.highestBet < state.rules.startChips * 0.68
+    ) {
+      const raiseMult = state.subPhase === 'river' ? 0.8 : 0.65;
+      return { type: 'raise', payload: { amount: snapBet(Math.max(bb * 2, (state.pot + toCall) * raiseMult)) } };
+    }
+
+    // フロップ/ターンのコンボドロー・ナッツフラッシュドローによるチェックレイズ／セミブラフレイズ
+    if (
+      (state.subPhase === 'flop' || state.subPhase === 'turn') &&
+      (hasComboDraw || (board.hasNutFlushDraw && spr >= 2.5)) &&
+      toCall <= state.pot * 0.75 &&
+      bot.chips > toCall + bb * 2 &&
+      Math.random() < 0.38
+    ) {
+      return { type: 'raise', payload: { amount: snapBet(Math.max(bb * 2, (state.pot + toCall) * 0.6)) } };
+    }
+
+    // 3. ポットオッズ＋ドローのインプライドオッズに基づくコール/フォールド
+    let impliedBonus = 0;
+    if (state.subPhase === 'flop') {
+      impliedBonus = hasComboDraw ? 0.11 : hasStrongDraw ? 0.08 : board.hasGutshot ? 0.04 : 0.03;
+    } else if (state.subPhase === 'turn') {
+      impliedBonus = hasComboDraw ? 0.08 : hasStrongDraw ? 0.06 : 0.02;
+    }
+    if (spr < 2) impliedBonus *= 0.4; // 低SPRではインプライドオッズが小さい
+
+    const heavyCommit = toCall > bot.chips * 0.42;
+    const minStrength =
+      state.subPhase === 'river'
+        ? heavyCommit
+          ? 1.15
+          : 0.92
+        : heavyCommit
+        ? 1.02
+        : 0.80;
+
+    if (equity + impliedBonus >= potOdds && (relativeStrength >= minStrength || hasComboDraw)) {
+      return { type: 'call' };
+    }
+
+    // 小額ベットへのIPフロート／ディフェンス
+    if (toCall <= bb && (relativeStrength >= 0.88 || (pos >= 0.7 && hasStrongDraw))) {
+      return { type: 'call' };
+    }
+
+    return { type: 'fold' };
+  }
+
+  // === STRONG: 50回MC・ポットオッズ・インプライドオッズ・フロップC-bet ===
   if (toCall === 0) {
     if (bot.chips < bb) return { type: 'call' };
 
-    // 非常に強いハンド：バリューベット（ポットの60%〜85%）
     if (equity >= 0.72 || relativeStrength >= 1.65) {
       const mult = state.subPhase === 'river' ? 0.8 : 0.6;
       const betAmt = snapBet(state.pot * mult);
       return { type: 'raise', payload: { amount: betAmt } };
     }
 
-    // 有利なハンド：プロテクション＆バリューベット（ポットの50%）
     if (relativeStrength >= 1.28 && Math.random() < 0.78) {
       const betAmt = snapBet(state.pot * 0.5);
       return { type: 'raise', payload: { amount: betAmt } };
     }
 
-    // フロップでのセミブラフ / コンティニュエーションベット
-    if (state.subPhase === 'flop' && relativeStrength >= 0.95 && Math.random() < 0.25) {
+    if (state.subPhase === 'flop' && relativeStrength >= 0.95 && Math.random() < 0.28) {
       const betAmt = snapBet(state.pot * 0.45);
       return { type: 'raise', payload: { amount: betAmt } };
     }
@@ -460,8 +910,6 @@ export function computeHoldemBotAction(state: HoldemInternalState): { type: stri
     return { type: 'call' };
   }
 
-  // ベット・レイズに直面している場面 (toCall > 0)
-  // 1. プリフロップでBB以下の少額コール（ブラインド補完やリンプ）
   if (state.subPhase === 'preflop' && toCall <= bb) {
     if (relativeStrength >= 1.42 && bot.chips >= toCall + bb * 2) {
       return { type: 'raise', payload: { amount: snapBet(bb * 2) } };
@@ -472,7 +920,6 @@ export function computeHoldemBotAction(state: HoldemInternalState): { type: stri
     return { type: 'fold' };
   }
 
-  // 2. モンスターハンドならリレイズでポットを膨らませる
   if (
     (equity >= 0.74 || relativeStrength >= 1.75) &&
     bot.chips > toCall + bb &&
@@ -482,11 +929,15 @@ export function computeHoldemBotAction(state: HoldemInternalState): { type: stri
     return { type: 'raise', payload: { amount: raiseAmt } };
   }
 
-  // 3. ポットオッズとインプライドオッズに基づくコール/フォールド判定
   const impliedBonus =
-    state.subPhase === 'preflop' ? 0.06 : state.subPhase === 'flop' ? 0.05 : state.subPhase === 'turn' ? 0.03 : 0;
+    state.subPhase === 'preflop'
+      ? 0.06
+      : state.subPhase === 'flop'
+      ? 0.05
+      : state.subPhase === 'turn'
+      ? 0.03
+      : 0;
 
-  // スタックの大部分を要求される大勝負では平均以上の勝率も要求
   const heavyCommit = toCall > bot.chips * 0.45;
   const minStrengthRequired = heavyCommit ? 1.05 : 0.82;
 
@@ -494,7 +945,6 @@ export function computeHoldemBotAction(state: HoldemInternalState): { type: stri
     return { type: 'call' };
   }
 
-  // リバーや小額ベットに対して十分な勝率がある場合はコール
   if (toCall <= bb && relativeStrength >= 0.92) {
     return { type: 'call' };
   }

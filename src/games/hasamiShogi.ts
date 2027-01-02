@@ -1,4 +1,5 @@
-import type { HasamiShogiRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, HasamiShogiRules, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type HasamiShogiCell = 0 | 1 | 2; // 0: empty, 1: P0 (先手・歩), 2: P1 (後手・と)
 
@@ -410,72 +411,504 @@ function maxOpponentImmediateCapture(
   return maxCap;
 }
 
+function getHasamiNow(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+interface OrderedHasamiMove {
+  move: HasamiShogiMove;
+  capCount: number;
+  orderScore: number;
+}
+
+function generateOrderedHasamiMoves(
+  board: HasamiShogiCell[][],
+  side: 1 | 2,
+  limit?: number
+): OrderedHasamiMove[] {
+  const oppSide: 1 | 2 = side === 1 ? 2 : 1;
+  const result: OrderedHasamiMove[] = [];
+
+  for (let r = 0; r < HASAMI_BOARD_SIZE; r++) {
+    for (let c = 0; c < HASAMI_BOARD_SIZE; c++) {
+      if (board[r][c] !== side) continue;
+      for (const [dr, dc] of ORTHO_DIRS) {
+        let nr = r + dr;
+        let nc = c + dc;
+        while (inBounds(nr, nc) && board[nr][nc] === 0) {
+          board[r][c] = 0;
+          board[nr][nc] = side;
+          const caps = findHasamiCaptures(board, nr, nc, side);
+          board[nr][nc] = 0;
+          board[r][c] = side;
+
+          const capCount = caps.length;
+          let order = capCount * 420 + (capCount >= 2 ? 200 : 0);
+
+          const centerDist = Math.abs(nr - 4) + Math.abs(nc - 4);
+          order += Math.max(0, 8 - centerDist) * 3;
+
+          if ((nr === 0 || nr === 8) && (nc === 0 || nc === 8)) {
+            order -= 26;
+          }
+
+          // Adjacent enemy pressure & friendly support
+          for (const [adr, adc] of ORTHO_DIRS) {
+            const ar = nr + adr;
+            const ac = nc + adc;
+            if (!inBounds(ar, ac) || (ar === r && ac === c)) continue;
+            const cell = board[ar][ac];
+            if (cell === oppSide) order += 12;
+            else if (cell === side) order += 6;
+          }
+
+          result.push({
+            move: { fromRow: r, fromCol: c, toRow: nr, toCol: nc },
+            capCount,
+            orderScore: order,
+          });
+
+          nr += dr;
+          nc += dc;
+        }
+      }
+    }
+  }
+
+  result.sort((a, b) => b.orderScore - a.orderScore);
+  return limit !== undefined && result.length > limit ? result.slice(0, limit) : result;
+}
+
+function evaluateHasamiBoard(
+  board: HasamiShogiCell[][],
+  botSide: 1 | 2,
+  botCaptured: number,
+  oppCaptured: number,
+  captureTarget: number,
+  enhanced: boolean
+): number {
+  const oppSide: 1 | 2 = botSide === 1 ? 2 : 1;
+
+  if (botCaptured >= captureTarget) return 100000;
+  if (oppCaptured >= captureTarget) return -100000;
+
+  let botPieces = 0;
+  let oppPieces = 0;
+  let score = (botCaptured - oppCaptured) * 185;
+
+  // 勝利リーチボーナス・ピンチ警告
+  if (botCaptured === captureTarget - 1) score += 70;
+  if (oppCaptured === captureTarget - 1) score -= 80;
+
+  for (let r = 0; r < HASAMI_BOARD_SIZE; r++) {
+    for (let c = 0; c < HASAMI_BOARD_SIZE; c++) {
+      const cell = board[r][c];
+      if (cell === 0) continue;
+
+      const isBot = cell === botSide;
+      if (isBot) botPieces++;
+      else oppPieces++;
+
+      const sign = isBot ? 1 : -1;
+      const otherSide: 1 | 2 = isBot ? oppSide : botSide;
+
+      // 中央支配
+      const centerDist = Math.abs(r - 4) + Math.abs(c - 4);
+      let pieceScore = Math.max(0, 8 - centerDist) * 3.2;
+
+      // 四隅の角挟みリスク
+      const isCorner = (r === 0 || r === 8) && (c === 0 || c === 8);
+      if (isCorner) {
+        pieceScore -= 24;
+      }
+
+      if (enhanced) {
+        let orthoOwn = 0;
+        let orthoOpp = 0;
+        let diagOwn = 0;
+
+        for (const [dr, dc] of ORTHO_DIRS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (!inBounds(nr, nc)) continue;
+          const nb = board[nr][nc];
+          if (nb === cell) orthoOwn++;
+          else if (nb === otherSide) orthoOpp++;
+        }
+
+        for (const [dr, dc] of [
+          [-1, -1],
+          [-1, 1],
+          [1, -1],
+          [1, 1],
+        ] as const) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (inBounds(nr, nc) && board[nr][nc] === cell) {
+            diagOwn++;
+          }
+        }
+
+        // 孤立駒ペナルティ（味方の援護がなく挟まれやすい駒）
+        if (orthoOwn === 0 && diagOwn === 0) {
+          const exposed = r >= 1 && r <= 7 && c >= 1 && c <= 7;
+          pieceScore -= exposed ? 28 : 16;
+        } else if (orthoOwn >= 1) {
+          // 連携陣形ボーナス（並び合っていると片側から挟まれにくい）
+          pieceScore += orthoOwn === 1 ? 10 : 15;
+        }
+
+        // 包囲・半挟み（フランク）陣形評価
+        // 自分の片側に敵駒があり、反対側が空マスなら挟まれる危険（＝敵側のフランク優勢）
+        for (const [dr, dc] of [
+          [1, 0],
+          [0, 1],
+        ] as const) {
+          const r1 = r - dr;
+          const c1 = c - dc;
+          const r2 = r + dr;
+          const c2 = c + dc;
+          if (!inBounds(r1, c1) || !inBounds(r2, c2)) continue;
+          const a = board[r1][c1];
+          const b = board[r2][c2];
+          if ((a === otherSide && b === 0) || (b === otherSide && a === 0)) {
+            pieceScore -= 16;
+          }
+        }
+
+        // 四隅で隣接1マスに敵が迫っている場合は強く減点
+        if (isCorner && orthoOpp >= 1) {
+          pieceScore -= 30;
+        }
+      }
+
+      score += sign * pieceScore;
+    }
+  }
+
+  if (oppPieces <= 1) return 100000;
+  if (botPieces <= 1) return -100000;
+
+  return score;
+}
+
+interface HasamiSearchCtx {
+  deadline: number;
+  aborted: boolean;
+}
+
+function hasamiAlphaBeta(
+  board: HasamiShogiCell[][],
+  sideToMove: 1 | 2,
+  botSide: 1 | 2,
+  botCaptured: number,
+  oppCaptured: number,
+  captureTarget: number,
+  depth: number,
+  ply: number,
+  alpha: number,
+  beta: number,
+  branchLimits: readonly number[],
+  enhanced: boolean,
+  ctx: HasamiSearchCtx
+): number {
+  if (ctx.aborted || getHasamiNow() >= ctx.deadline) {
+    ctx.aborted = true;
+    return evaluateHasamiBoard(board, botSide, botCaptured, oppCaptured, captureTarget, enhanced);
+  }
+
+  if (botCaptured >= captureTarget) return 100000 - ply * 100;
+  if (oppCaptured >= captureTarget) return -100000 + ply * 100;
+
+  if (depth <= 0) {
+    let val = evaluateHasamiBoard(board, botSide, botCaptured, oppCaptured, captureTarget, enhanced);
+    // 奇数深さ(3-ply)の末端は相手手番なので、相手の即捕獲脅威を軽く織り込んで地平線効果を軽減
+    if (enhanced && sideToMove !== botSide) {
+      const oppThreat = maxOpponentImmediateCapture(board, sideToMove);
+      if (oppCaptured + oppThreat >= captureTarget) {
+        return -95000 + ply * 100;
+      }
+      val -= oppThreat * 125;
+    }
+    return val;
+  }
+
+  const oppOfMover: 1 | 2 = sideToMove === 1 ? 2 : 1;
+  const limit = branchLimits[Math.min(ply, branchLimits.length - 1)];
+  const ordered = generateOrderedHasamiMoves(board, sideToMove, limit);
+
+  if (ordered.length === 0) {
+    // 動ける手がない＝負け
+    return sideToMove === botSide ? -100000 + ply * 100 : 100000 - ply * 100;
+  }
+
+  const isMaximizing = sideToMove === botSide;
+
+  if (isMaximizing) {
+    let best = -Infinity;
+    for (const item of ordered) {
+      if (getHasamiNow() >= ctx.deadline) {
+        ctx.aborted = true;
+        break;
+      }
+      const { move } = item;
+      board[move.fromRow][move.fromCol] = 0;
+      board[move.toRow][move.toCol] = sideToMove;
+      const caps = findHasamiCaptures(board, move.toRow, move.toCol, sideToMove);
+      for (const pos of caps) board[pos.row][pos.col] = 0;
+
+      const nextBotCap = botCaptured + caps.length;
+      const val =
+        nextBotCap >= captureTarget || countPieces(board, oppOfMover) <= 1
+          ? 100000 - ply * 100
+          : hasamiAlphaBeta(
+              board,
+              oppOfMover,
+              botSide,
+              nextBotCap,
+              oppCaptured,
+              captureTarget,
+              depth - 1,
+              ply + 1,
+              alpha,
+              beta,
+              branchLimits,
+              enhanced,
+              ctx
+            );
+
+      for (const pos of caps) board[pos.row][pos.col] = oppOfMover;
+      board[move.toRow][move.toCol] = 0;
+      board[move.fromRow][move.fromCol] = sideToMove;
+
+      if (val > best) best = val;
+      if (best > alpha) alpha = best;
+      if (beta <= alpha || ctx.aborted) break;
+    }
+    return best === -Infinity
+      ? evaluateHasamiBoard(board, botSide, botCaptured, oppCaptured, captureTarget, enhanced)
+      : best;
+  } else {
+    let best = Infinity;
+    for (const item of ordered) {
+      if (getHasamiNow() >= ctx.deadline) {
+        ctx.aborted = true;
+        break;
+      }
+      const { move } = item;
+      board[move.fromRow][move.fromCol] = 0;
+      board[move.toRow][move.toCol] = sideToMove;
+      const caps = findHasamiCaptures(board, move.toRow, move.toCol, sideToMove);
+      for (const pos of caps) board[pos.row][pos.col] = 0;
+
+      const nextOppCap = oppCaptured + caps.length;
+      const val =
+        nextOppCap >= captureTarget || countPieces(board, oppOfMover) <= 1
+          ? -100000 + ply * 100
+          : hasamiAlphaBeta(
+              board,
+              oppOfMover,
+              botSide,
+              botCaptured,
+              nextOppCap,
+              captureTarget,
+              depth - 1,
+              ply + 1,
+              alpha,
+              beta,
+              branchLimits,
+              enhanced,
+              ctx
+            );
+
+      for (const pos of caps) board[pos.row][pos.col] = oppOfMover;
+      board[move.toRow][move.toCol] = 0;
+      board[move.fromRow][move.fromCol] = sideToMove;
+
+      if (val < best) best = val;
+      if (best < beta) beta = best;
+      if (beta <= alpha || ctx.aborted) break;
+    }
+    return best === Infinity
+      ? evaluateHasamiBoard(board, botSide, botCaptured, oppCaptured, captureTarget, enhanced)
+      : best;
+  }
+}
+
 export function computeHasamiShogiBotAction(
-  state: HasamiShogiInternalState
+  state: HasamiShogiInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
   const opp = state.players[state.turnIndex === 0 ? 1 : 0];
+  const captureTarget = state.rules.captureTarget;
 
-  const moves: HasamiShogiMove[] = [];
-  for (let r = 0; r < HASAMI_BOARD_SIZE; r++) {
-    for (let c = 0; c < HASAMI_BOARD_SIZE; c++) {
-      if (state.board[r][c] !== bot.side) continue;
-      const dests = getHasamiLegalDestinations(state.board, r, c);
-      for (const d of dests) {
-        moves.push({ fromRow: r, fromCol: c, toRow: d.row, toCol: d.col });
-      }
-    }
+  const simBoard = state.board.map((row) => [...row]);
+  const allOrdered = generateOrderedHasamiMoves(simBoard, bot.side);
+  if (allOrdered.length === 0) return null;
+  if (allOrdered.length === 1) {
+    return { type: 'move', payload: allOrdered[0].move };
   }
-  if (moves.length === 0) return null;
 
-  let bestMove = moves[0];
-  let bestScore = -Infinity;
+  // 即勝利手（目標枚数到達 / 相手残り1枚以下 / 相手不動）は全難易度で即決
+  for (const item of allOrdered) {
+    const { move } = item;
+    simBoard[move.fromRow][move.fromCol] = 0;
+    simBoard[move.toRow][move.toCol] = bot.side;
+    const caps = findHasamiCaptures(simBoard, move.toRow, move.toCol, bot.side);
+    for (const pos of caps) simBoard[pos.row][pos.col] = 0;
 
-  for (const move of moves) {
-    const sim = simulateHasamiMove(state.board, move, bot.side);
-    if (!sim.valid || !sim.nextBoard) continue;
+    const isInstantWin =
+      bot.captured + caps.length >= captureTarget ||
+      countPieces(simBoard, opp.side) <= 1 ||
+      !hasAnyLegalMove(simBoard, opp.side);
 
-    const capCount = sim.captures.length;
-    const oppRemaining = countPieces(sim.nextBoard, opp.side);
-    if (bot.captured + capCount >= state.rules.captureTarget || oppRemaining <= 1) {
+    for (const pos of caps) simBoard[pos.row][pos.col] = opp.side;
+    simBoard[move.toRow][move.toCol] = 0;
+    simBoard[move.fromRow][move.fromCol] = bot.side;
+
+    if (isInstantWin) {
       return { type: 'move', payload: move };
     }
+  }
 
-    let score = 0;
+  // --- normal: 1手読み（反撃ペナルティ半減）+ pickScoredMove ノイズ ---
+  if (difficulty === 'normal') {
+    const scored: { move: HasamiShogiMove; score: number }[] = [];
 
-    // 1. 捕獲ボーナス（複数取りを大きく優遇）
-    score += capCount * 140 + (capCount >= 2 ? 60 : 0);
+    for (const item of allOrdered) {
+      const { move } = item;
+      const sim = simulateHasamiMove(state.board, move, bot.side);
+      if (!sim.valid || !sim.nextBoard) continue;
 
-    // 2. 相手の即反撃捕獲リスクを強く減点
-    const oppThreat = maxOpponentImmediateCapture(sim.nextBoard, opp.side);
-    score -= oppThreat * 115;
+      const capCount = sim.captures.length;
+      let score = 0;
+      score += capCount * 140 + (capCount >= 2 ? 60 : 0);
 
-    // 3. 中央展開ボーナス
-    const centerDist = Math.abs(move.toRow - 4) + Math.abs(move.toCol - 4);
-    score += Math.max(0, 8 - centerDist) * 3.2;
+      // 相手の反撃捕獲リスクを半減させてカジュアルな隙を作る
+      const oppThreat = maxOpponentImmediateCapture(sim.nextBoard, opp.side);
+      score -= oppThreat * 58;
 
-    // 4. 四隅への移動は角挟みリスクがあるため減点
-    const isCorner =
-      (move.toRow === 0 || move.toRow === 8) && (move.toCol === 0 || move.toCol === 8);
-    if (isCorner) score -= 24;
+      const centerDist = Math.abs(move.toRow - 4) + Math.abs(move.toCol - 4);
+      score += Math.max(0, 8 - centerDist) * 3.2;
 
-    // 5. 相手駒への隣接圧力（挟みの準備）
-    for (const [dr, dc] of ORTHO_DIRS) {
-      const nr = move.toRow + dr;
-      const nc = move.toCol + dc;
-      if (inBounds(nr, nc) && sim.nextBoard[nr][nc] === opp.side) {
-        score += 6;
+      const isCorner =
+        (move.toRow === 0 || move.toRow === 8) && (move.toCol === 0 || move.toCol === 8);
+      if (isCorner) score -= 24;
+
+      for (const [dr, dc] of ORTHO_DIRS) {
+        const nr = move.toRow + dr;
+        const nc = move.toCol + dc;
+        if (inBounds(nr, nc) && sim.nextBoard[nr][nc] === opp.side) {
+          score += 6;
+        }
       }
+
+      scored.push({ move, score });
     }
 
-    // 6. わずかなゆらぎ
-    score += Math.random() * 2.5;
+    const chosen = pickScoredMove(scored, 'normal', { normalNoise: 38, normalTopK: 5 });
+    return { type: 'move', payload: chosen ?? allOrdered[0].move };
+  }
 
-    if (score > bestScore) {
-      bestScore = score;
+  // --- strong: 上位16手に対する2手読みミニマックス (相手上位14手, ~45ms) ---
+  if (difficulty === 'strong') {
+    const startTime = getHasamiNow();
+    const ctx: HasamiSearchCtx = { deadline: startTime + 45, aborted: false };
+    const rootPool = allOrdered.slice(0, Math.min(16, allOrdered.length));
+    const branchLimits = [14] as const;
+
+    let bestMove = rootPool[0].move;
+    let bestScore = -Infinity;
+    let alpha = -Infinity;
+
+    for (const item of rootPool) {
+      if (getHasamiNow() >= ctx.deadline) break;
+      const { move } = item;
+      simBoard[move.fromRow][move.fromCol] = 0;
+      simBoard[move.toRow][move.toCol] = bot.side;
+      const caps = findHasamiCaptures(simBoard, move.toRow, move.toCol, bot.side);
+      for (const pos of caps) simBoard[pos.row][pos.col] = 0;
+
+      const val = hasamiAlphaBeta(
+        simBoard,
+        opp.side,
+        bot.side,
+        bot.captured + caps.length,
+        opp.captured,
+        captureTarget,
+        1,
+        0,
+        alpha,
+        Infinity,
+        branchLimits,
+        false,
+        ctx
+      );
+
+      for (const pos of caps) simBoard[pos.row][pos.col] = opp.side;
+      simBoard[move.toRow][move.toCol] = 0;
+      simBoard[move.fromRow][move.fromCol] = bot.side;
+
+      const score = val + (Math.random() - 0.5) * 4;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = move;
+      }
+      if (score > alpha) alpha = score;
+      if (ctx.aborted) break;
+    }
+
+    return { type: 'move', payload: bestMove };
+  }
+
+  // --- strongest: 3手読み Alpha-Beta (top 18 -> 12 -> 10, ~95ms) + 孤立駒減点・包囲/連携陣形評価 ---
+  const startTime = getHasamiNow();
+  const ctx: HasamiSearchCtx = { deadline: startTime + 95, aborted: false };
+  const rootPool = allOrdered.slice(0, Math.min(18, allOrdered.length));
+  const branchLimits = [12, 10] as const;
+
+  let bestMove = rootPool[0].move;
+  let bestScore = -Infinity;
+  let alpha = -Infinity;
+
+  for (const item of rootPool) {
+    if (getHasamiNow() >= ctx.deadline) break;
+    const { move } = item;
+    simBoard[move.fromRow][move.fromCol] = 0;
+    simBoard[move.toRow][move.toCol] = bot.side;
+    const caps = findHasamiCaptures(simBoard, move.toRow, move.toCol, bot.side);
+    for (const pos of caps) simBoard[pos.row][pos.col] = 0;
+
+    const val = hasamiAlphaBeta(
+      simBoard,
+      opp.side,
+      bot.side,
+      bot.captured + caps.length,
+      opp.captured,
+      captureTarget,
+      2,
+      0,
+      alpha,
+      Infinity,
+      branchLimits,
+      true,
+      ctx
+    );
+
+    for (const pos of caps) simBoard[pos.row][pos.col] = opp.side;
+    simBoard[move.toRow][move.toCol] = 0;
+    simBoard[move.fromRow][move.fromCol] = bot.side;
+
+    if (ctx.aborted && bestScore > -Infinity) break;
+
+    if (val > bestScore) {
+      bestScore = val;
       bestMove = move;
     }
+    if (val > alpha) alpha = val;
+    if (bestScore >= 90000) break;
   }
 
   return { type: 'move', payload: bestMove };

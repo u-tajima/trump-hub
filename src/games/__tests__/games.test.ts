@@ -55,7 +55,9 @@ import {
 } from '../../utils/scoreBoard';
 import { resolveHostLocalView, SPECTATOR_VIEW_ID } from '../../utils/localPlay';
 import { computeFlickVelocity } from '../../utils/flickInput';
-import type { LobbyState } from '../../types/game';
+import type { CpuDifficulty, GameId, LobbyState } from '../../types/game';
+import { initGameEngine, tickGameEngine } from '../engineDispatcher';
+import { resolveBotDifficulty } from '../botUtils';
 
 const makePlayers = (count: number): PlayerInfo[] =>
   Array.from({ length: count }, (_, i) => ({
@@ -570,8 +572,12 @@ describe('Enhanced CPU AI', () => {
     // 3と5どちらも heart-4 に出せるが、5を出せば 6 -> 7 と3連続で繋がる
     state.players[0].fieldHand = [c('spade', 3), c('spade', 5), c('diamond', 6), c('club', 7)];
 
-    const act = computeSpeedBotAction(state, 'p1');
+    const act = computeSpeedBotAction(state, 'p1', 'strong');
     expect(act).toEqual({ type: 'play', payload: { cardId: 'spade-5', pileIndex: 0 } });
+    const strongestAct = computeSpeedBotAction(state, 'p1', 'strongest');
+    expect(strongestAct).toEqual({ type: 'play', payload: { cardId: 'spade-5', pileIndex: 0 } });
+    const normalAct = computeSpeedBotAction(state, 'p1', 'normal');
+    expect(normalAct?.type).toBe('play');
   });
 
   it('Poker CPU keeps 4-card flush draws and Holdem/Chinchiro CPUs make EV-based decisions', () => {
@@ -580,7 +586,7 @@ describe('Enhanced CPU AI', () => {
     const poker = initPoker(players, GAME_REGISTRY.poker.defaultRules);
     poker.subPhase = 'draw';
     poker.turnIndex = 1;
-    // スペード4枚＋ハート1枚のハイカード → ハート1枚だけを交換するフラッシュドロー
+    // スペード4枚＋ハート1枚のハイカード → strong/strongestはハート1枚だけを交換するフラッシュドロー
     poker.players[1].hand = [
       c('spade', 2),
       c('spade', 5),
@@ -588,22 +594,32 @@ describe('Enhanced CPU AI', () => {
       c('spade', 12),
       c('heart', 7),
     ];
-    const drawAct = computePokerBotAction(poker);
-    expect(drawAct).toEqual({ type: 'draw', payload: { discardIds: ['heart-7'] } });
+    expect(computePokerBotAction(poker, 'strong')).toEqual({
+      type: 'draw',
+      payload: { discardIds: ['heart-7'] },
+    });
+    expect(computePokerBotAction(poker, 'strongest')).toEqual({
+      type: 'draw',
+      payload: { discardIds: ['heart-7'] },
+    });
+    expect(computePokerBotAction(poker, 'normal')?.type).toBe('draw');
 
     // Holdem: ポケットA (A-A) ならプリフロップでもフォールドせずコールまたはレイズ
     const holdem = initHoldem(players, GAME_REGISTRY.holdem.defaultRules);
     holdem.players[holdem.turnIndex].holeCards = [c('spade', 1), c('heart', 1)];
-    const holdemAct = computeHoldemBotAction(holdem);
+    const holdemAct = computeHoldemBotAction(holdem, 'strong');
     expect(holdemAct?.type).not.toBe('fold');
 
-    // Chinchiro: 親がシゴロ(strength 70)の時は子のCPUは最小額(5点)に絞る
+    // Chinchiro: 親がシゴロ(strength 70)の時は子のCPU(strong/strongest)は最小額(5点)に絞る
     const chin = initChinchiro(players, GAME_REGISTRY.chinchiro.defaultRules);
     chin.players[0].currentHand = evaluateChinchiroDice([4, 5, 6]);
     chin.players[0].doneThisRound = true;
     chin.turnIndex = 1;
-    const chinAct = computeChinchiroBotAction(chin);
-    expect(chinAct).toEqual({ type: 'setStake', payload: { amount: 5 } });
+    expect(computeChinchiroBotAction(chin, 'strong')).toEqual({ type: 'setStake', payload: { amount: 5 } });
+    expect(computeChinchiroBotAction(chin, 'strongest')).toEqual({
+      type: 'setStake',
+      payload: { amount: 5 },
+    });
   });
 
   it('Reversi CPU prefers corner over X-square trap', () => {
@@ -1471,5 +1487,100 @@ describe('9 new games engines (Hex, Checkers, Backgammon, GunjinShogi, CoinSocce
     expect(winRes.error).toBeUndefined();
     expect(winRes.state.phase).toBe('finished');
     expect(winRes.state.winnerId).toBe('p1');
+  });
+});
+
+describe('CPU Difficulty (normal / strong / strongest)', () => {
+  const DIFFICULTIES: CpuDifficulty[] = ['normal', 'strong', 'strongest'];
+
+  it('resolves botDifficulty with normal fallback and propagates to AirHockey state', () => {
+    const players: PlayerInfo[] = [
+      { id: 'h1', name: 'Host', isHost: true, isBot: false, connected: true },
+      { id: 'b1', name: 'CPU 1', isHost: false, isBot: true, botDifficulty: 'strongest', connected: true },
+      { id: 'b2', name: 'CPU 2', isHost: false, isBot: true, connected: true },
+    ];
+    expect(resolveBotDifficulty(players, 'b1')).toBe('strongest');
+    expect(resolveBotDifficulty(players, 'b2')).toBe('normal');
+    expect(resolveBotDifficulty(players, 'unknown')).toBe('normal');
+
+    const ah = initAirHockey([players[0], players[1]], GAME_REGISTRY.airhockey.defaultRules);
+    expect(ah.players[1].botDifficulty).toBe('strongest');
+  });
+
+  it('executes legal moves across all bot-enabled games for normal, strong, and strongest via tickGameEngine', () => {
+    const botGames = (Object.keys(GAME_REGISTRY) as GameId[]).filter(
+      (id) => id !== 'scoreboard' && id !== 'airhockey' && GAME_REGISTRY[id].allowBots !== false
+    );
+    expect(botGames.length).toBe(39);
+
+    for (const diff of DIFFICULTIES) {
+      for (const gameId of botGames) {
+        const meta = GAME_REGISTRY[gameId];
+        const count = Math.max(2, meta.minPlayers);
+        const players: PlayerInfo[] = Array.from({ length: count }, (_, i) => ({
+          id: `bot-${i}`,
+          name: `CPU ${i + 1}`,
+          isHost: i === 0,
+          isBot: true,
+          botDifficulty: diff,
+          connected: true,
+        }));
+
+        let state = initGameEngine(gameId, players, meta.defaultRules);
+        // 物理系ゲームの初回Bot遅延を解除して即実行を検証
+        if ('nextBotActionAt' in state) {
+          state = { ...state, nextBotActionAt: 0 } as typeof state;
+        }
+        // battleship / gunjinshogi は setup -> battle へ1手進めた後も検証
+        const next1 = tickGameEngine(gameId, state, players);
+        expect(next1, `${gameId} (${diff}) should produce a state transition`).not.toBeNull();
+        if (next1 && next1.phase === 'playing') {
+          let prep = next1;
+          if ('nextBotActionAt' in prep) {
+            prep = { ...prep, nextBotActionAt: 0 } as typeof prep;
+          }
+          // 2手目（setupフェーズ完了や次ターン）も例外なく動くこと
+          tickGameEngine(gameId, prep, players);
+        }
+      }
+    }
+  });
+
+  it('Memory strongest uses 100% recall and anti-leakage on 2nd flip', () => {
+    const players = makePlayers(2);
+    players[0].isBot = true;
+    const state = initMemory(players, { deckSize: 20, extraTurnOnMatch: true, jokerPair: false });
+    state.turnIndex = 0;
+    state.tiles[0].card = c('spade', 3);
+    state.tiles[1].card = c('heart', 9);
+    state.tiles[2].card = c('club', 11);
+    state.flippedIndices = [2];
+    state.seenIndices = [0, 1, 2];
+
+    // 2番(J)のペアは記憶にないので、strongestは新しい未知タイルではなく既知ハズレ(0 or 1)を選んで情報漏洩を防ぐ
+    const act = computeMemoryBotAction(state, 'strongest');
+    expect(act?.type).toBe('flip');
+    const idx = (act?.payload as { index: number }).index;
+    expect([0, 1]).toContain(idx);
+  });
+
+  it('Battleship strongest heatmap targets cells adjacent to active hits', () => {
+    const players = makePlayers(2);
+    players[0].isBot = true;
+    let state = initBattleship(players, { boardSize: 8, extraTurnOnHit: false });
+    state = applyBattleshipAction(state, 'p1', { type: 'confirmSetup' }).state;
+    state = applyBattleshipAction(state, 'p2', { type: 'confirmSetup' }).state;
+    state.turnIndex = 0;
+    // 相手盤面の (3,3) に未撃沈ヒットがある状態を模擬
+    state.players[1].shotsReceived = Array.from({ length: 8 }, () =>
+      Array(8).fill(null) as (null | 'miss' | 'hit')[]
+    );
+    state.players[1].shotsReceived[3][3] = 'hit';
+
+    const act = computeBattleshipBotAction(state, 'strongest');
+    expect(act?.type).toBe('fire');
+    const { row, col } = act?.payload as { row: number; col: number };
+    const manhattan = Math.abs(row - 3) + Math.abs(col - 3);
+    expect(manhattan).toBe(1);
   });
 });

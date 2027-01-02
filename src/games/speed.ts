@@ -1,6 +1,7 @@
 import { type Card, formatCardShort } from '../types/card';
-import type { PlayerInfo, SpeedRules } from '../types/game';
+import type { CpuDifficulty, PlayerInfo, SpeedRules } from '../types/game';
 import { createDeck, shuffle } from '../utils/deck';
+import { pickScoredMove } from './botUtils';
 
 export interface SpeedPlayerState {
   id: string;
@@ -262,17 +263,79 @@ function computeLongestChainFromHand(topCard: Card, remainingHand: Card[], rules
   return best;
 }
 
-export function computeSpeedBotAction(state: SpeedInternalState, botId: string): { type: string; payload?: unknown } | null {
-  const bot = state.players.find((p) => p.id === botId);
-  if (!bot) return null;
+function searchTwoPileMaxCombo(
+  pile0: Card,
+  pile1: Card,
+  remainingHand: Card[],
+  rules: SpeedRules
+): number {
+  if (remainingHand.length === 0) return 0;
+  let best = 0;
+  for (let i = 0; i < remainingHand.length; i++) {
+    const c = remainingHand[i];
+    const nextRem = remainingHand.filter((_, idx) => idx !== i);
+    if (canPlaceOnSpeedPile(c, pile0, rules)) {
+      const len = 1 + searchTwoPileMaxCombo(c, pile1, nextRem, rules);
+      if (len > best) best = len;
+      if (best === remainingHand.length) return best;
+    }
+    if (canPlaceOnSpeedPile(c, pile1, rules)) {
+      const len = 1 + searchTwoPileMaxCombo(pile0, c, nextRem, rules);
+      if (len > best) best = len;
+      if (best === remainingHand.length) return best;
+    }
+  }
+  return best;
+}
+
+export function computeSpeedBotAction(
+  state: SpeedInternalState,
+  botId: string,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } | null {
+  const botIdx = state.players.findIndex((p) => p.id === botId);
+  if (botIdx < 0) return null;
+  const bot = state.players[botIdx];
+  const opp = state.players[botIdx === 0 ? 1 : 0];
 
   const activeHand = getActiveCards(bot.fieldHand);
+
+  // normal: 合法手の中からランダムに1手選択（コンボ探索なし）
+  if (difficulty === 'normal') {
+    const legalMoves: { cardId: string; pileIndex: 0 | 1 }[] = [];
+    for (const c of activeHand) {
+      for (const pileIndex of [0, 1] as const) {
+        if (canPlaceOnSpeedPile(c, state.centerPiles[pileIndex], state.rules)) {
+          legalMoves.push({ cardId: c.id, pileIndex });
+        }
+      }
+    }
+    if (legalMoves.length > 0) {
+      const pick = legalMoves[Math.floor(Math.random() * legalMoves.length)];
+      return { type: 'play', payload: pick };
+    }
+    if (!state.rules.autoRefill && activeHand.length < 4 && bot.drawPile.length > 0) {
+      return { type: 'refill' };
+    }
+    if (!bot.readyFlip) {
+      return { type: 'readyFlip' };
+    }
+    return null;
+  }
+
   const rankCounts = new Map<number, number>();
   for (const c of activeHand) {
     rankCounts.set(c.rank, (rankCounts.get(c.rank) ?? 0) + 1);
   }
 
-  let bestMove: { cardId: string; pileIndex: 0 | 1; score: number } | null = null;
+  const oppHand = getActiveCards(opp.fieldHand);
+  const oppPlayableOnPile: [number, number] = [
+    oppHand.filter((oc) => canPlaceOnSpeedPile(oc, state.centerPiles[0], state.rules)).length,
+    oppHand.filter((oc) => canPlaceOnSpeedPile(oc, state.centerPiles[1], state.rules)).length,
+  ];
+  const oppUrgency = opp.drawPile.length + oppHand.length <= 6 ? 1.5 : 1.0;
+
+  const scoredMoves: { move: { cardId: string; pileIndex: 0 | 1 }; score: number }[] = [];
 
   for (const c of activeHand) {
     const remaining = activeHand.filter((h) => h.id !== c.id);
@@ -280,30 +343,69 @@ export function computeSpeedBotAction(state: SpeedInternalState, botId: string):
       if (!canPlaceOnSpeedPile(c, state.centerPiles[pileIndex], state.rules)) continue;
 
       let score = 0;
-      // 1. このカードを出した直後に手札から連続コンボで繋げられる最大チェーン長
-      const chainLen = computeLongestChainFromHand(c, remaining, state.rules);
-      score += chainLen * 50;
 
-      // 2. もう片方の台札にも残りの手札で出せるカードが残るか（両方の台札を生かす）
-      const otherPile = state.centerPiles[pileIndex === 0 ? 1 : 0];
-      if (remaining.some((remCard) => canPlaceOnSpeedPile(remCard, otherPile, state.rules))) {
-        score += 25;
+      if (difficulty === 'strongest') {
+        // 1. 両台札を使った同時2パイルDFS最大コンボ長を探索
+        const nextP0 = pileIndex === 0 ? c : state.centerPiles[0];
+        const nextP1 = pileIndex === 1 ? c : state.centerPiles[1];
+        const twoPileCombo = 1 + searchTwoPileMaxCombo(nextP0, nextP1, remaining, state.rules);
+
+        // 山札0で手札全出し切り勝利が確定するコンボを最優先
+        if (bot.drawPile.length === 0 && twoPileCombo === activeHand.length) {
+          score += 10000;
+        }
+        score += twoPileCombo * 75;
+
+        // 2. 相手の公開場札（fieldHand）妨害：相手が出せる台札を優先的に潰す
+        const blockedOppCards = oppPlayableOnPile[pileIndex];
+        const oppPlayableAfter = oppHand.filter((oc) =>
+          canPlaceOnSpeedPile(oc, c, state.rules)
+        ).length;
+        // 相手が出せる台札を上書きして止められれば高加点、逆に相手の場札へ繋げてしまう着地は大減点
+        score += blockedOppCards * 38 * oppUrgency;
+        score -= oppPlayableAfter * 46 * oppUrgency;
+        if (blockedOppCards > 0 && oppPlayableAfter === 0) {
+          score += 32 * oppUrgency; // 完全ブロックボーナス
+        }
+
+        // 3. 両方の台札に自分の次手がある状態を維持
+        const otherPile = state.centerPiles[pileIndex === 0 ? 1 : 0];
+        const canPlayNextOnNew = remaining.some((r) => canPlaceOnSpeedPile(r, c, state.rules));
+        const canPlayNextOnOther = remaining.some((r) =>
+          canPlaceOnSpeedPile(r, otherPile, state.rules)
+        );
+        if (canPlayNextOnNew && canPlayNextOnOther) score += 28;
+        else if (canPlayNextOnNew || canPlayNextOnOther) score += 12;
+
+        // 4. 手札内のダブり数字を優先消化して受け入れ幅を広げる
+        if ((rankCounts.get(c.rank) ?? 0) >= 2) {
+          score += 15;
+        }
+      } else {
+        // strong: 既存の単一パイル最長チェーン＋両台札互換性ヒューリスティック
+        const chainLen = computeLongestChainFromHand(c, remaining, state.rules);
+        score += chainLen * 50;
+
+        const otherPile = state.centerPiles[pileIndex === 0 ? 1 : 0];
+        if (remaining.some((remCard) => canPlaceOnSpeedPile(remCard, otherPile, state.rules))) {
+          score += 25;
+        }
+
+        if ((rankCounts.get(c.rank) ?? 0) >= 2) {
+          score += 12;
+        }
       }
 
-      // 3. 手札内でダブっている数字を先に処理して受けを広げる
-      if ((rankCounts.get(c.rank) ?? 0) >= 2) {
-        score += 12;
-      }
-
-      if (!bestMove || score > bestMove.score) {
-        bestMove = { cardId: c.id, pileIndex, score };
-      }
+      scoredMoves.push({ move: { cardId: c.id, pileIndex }, score });
     }
   }
 
   // 出せるカードがあれば補充より先に即座に場へ出して主導権を握る
-  if (bestMove) {
-    return { type: 'play', payload: { cardId: bestMove.cardId, pileIndex: bestMove.pileIndex } };
+  if (scoredMoves.length > 0) {
+    const chosen =
+      pickScoredMove(scoredMoves, difficulty, { strongNoise: 8, strongTopK: 2 }) ??
+      scoredMoves[0].move;
+    return { type: 'play', payload: chosen };
   }
 
   if (!state.rules.autoRefill && activeHand.length < 4 && bot.drawPile.length > 0) {

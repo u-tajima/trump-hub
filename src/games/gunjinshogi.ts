@@ -1,4 +1,4 @@
-import type { GunjinShogiRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, GunjinShogiRules, PlayerInfo } from '../types/game';
 
 export type GunjinPieceType =
   | 'taisho'
@@ -727,7 +727,8 @@ export function applyGunjinShogiAction(
 }
 
 export function computeGunjinShogiBotAction(
-  state: GunjinShogiInternalState
+  state: GunjinShogiInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
@@ -743,51 +744,414 @@ export function computeGunjinShogiBotAction(
   if (moves.length === 0) return null;
 
   const targetHqRow = oppSide === 0 ? 7 : 0;
+  const ownHqRow = bot.side === 0 ? 7 : 0;
+  const hqDist = (r: number, c: number, hqRow: number): number =>
+    Math.abs(r - hqRow) + Math.min(Math.abs(c - 2), Math.abs(c - 3));
+
+  const attackStrength: Record<GunjinPieceType, number> = {
+    taisho: 26,
+    chujo: 28,
+    shosho: 25,
+    hikoki: 24,
+    tank: 22,
+    taisa: 18,
+    chusa: 15,
+    shosa: 12,
+    kihei: 10,
+    taii: 8,
+    kohei: 16,
+    spy: 14,
+    jirai: 0,
+    gunki: 0,
+  };
+
+  // ===== NORMAL: ゆるめのHQ前進 + 大きめノイズ =====
+  if (difficulty === 'normal') {
+    let bestMove = moves[0];
+    let bestScore = -Infinity;
+
+    for (const m of moves) {
+      const piece = state.board[m.fromRow][m.fromCol]!;
+      const target = state.board[m.toRow][m.toCol];
+      let score = 0;
+
+      if (isHeadquarters(m.toRow, m.toCol, oppSide)) {
+        score += target ? 125 : 460;
+      }
+
+      const curDist = hqDist(m.fromRow, m.fromCol, targetHqRow);
+      const nextDist = hqDist(m.toRow, m.toCol, targetHqRow);
+      score += (curDist - nextDist) * 10;
+
+      if (target) {
+        score += attackStrength[piece.type] ?? 10;
+      }
+
+      if (isBridgeCol(m.toCol) && (m.toRow === 3 || m.toRow === 4)) {
+        score += 6;
+      }
+
+      score += Math.random() * 14;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = m;
+      }
+    }
+
+    return {
+      type: 'move',
+      payload: {
+        fromRow: bestMove.fromRow,
+        fromCol: bestMove.fromCol,
+        toRow: bestMove.toRow,
+        toCol: bestMove.toCol,
+      },
+    };
+  }
+
+  // ===== STRONG & STRONGEST 共通: 公正な盤面観測（敵駒の type は絶対に覗かない） =====
+  const oppPositions: GunjinCoord[] = [];
+  let myScoutsAndOfficers = 0;
+  let myKoheiCount = 0;
+  let myMidGenerals = 0; // chujo / shosho
+  let ownGunkiPos: GunjinCoord | null = null;
+
+  for (let r = 0; r < GUNJIN_ROWS; r++) {
+    for (let c = 0; c < GUNJIN_COLS; c++) {
+      const cell = state.board[r][c];
+      if (!cell) continue;
+      if (cell.owner === oppSide) {
+        oppPositions.push({ row: r, col: c });
+      } else {
+        if (cell.type === 'kohei') myKoheiCount++;
+        if (cell.type === 'chujo' || cell.type === 'shosho') myMidGenerals++;
+        if (cell.type === 'gunki') ownGunkiPos = { row: r, col: c };
+        if (
+          cell.type === 'kohei' ||
+          cell.type === 'kihei' ||
+          cell.type === 'taii' ||
+          cell.type === 'shosa' ||
+          cell.type === 'chusa' ||
+          cell.type === 'taisa' ||
+          cell.type === 'tank' ||
+          cell.type === 'hikoki'
+        ) {
+          myScoutsAndOfficers++;
+        }
+      }
+    }
+  }
+
+  // 公開情報（位置・直前手・直前戦闘結果）から敵駒の特徴を公正に推定
+  const oppBackRows = oppSide === 1 ? [0, 1] : [6, 7];
+  const isEnemyBackRow = (r: number) => r === oppBackRows[0] || r === oppBackRows[1];
+  const urgentThreats = oppPositions.filter((p) => hqDist(p.row, p.col, ownHqRow) <= 3);
+  const criticalThreats = oppPositions.filter((p) => hqDist(p.row, p.col, ownHqRow) <= 2);
+
+  // 直前に動いた敵駒の公開挙動から移動力を推定
+  let lastMovedEnemyKey: string | null = null;
+  let deducedHikokiKey: string | null = null;
+  if (state.lastMove) {
+    const lm = state.lastMove;
+    const landed = state.board[lm.toRow]?.[lm.toCol];
+    if (landed && landed.owner === oppSide) {
+      lastMovedEnemyKey = `${lm.toRow},${lm.toCol}`;
+      const crossedOffBridge =
+        crossesRiver(lm.fromRow, lm.toRow) && !isBridgeCol(lm.toCol);
+      let jumpedOverPiece = false;
+      if (lm.fromCol === lm.toCol && Math.abs(lm.toRow - lm.fromRow) >= 2) {
+        const step = lm.toRow > lm.fromRow ? 1 : -1;
+        for (let r = lm.fromRow + step; r !== lm.toRow; r += step) {
+          if (state.board[r][lm.fromCol] !== null) {
+            jumpedOverPiece = true;
+            break;
+          }
+        }
+      }
+      if (crossedOffBridge || jumpedOverPiece) {
+        deducedHikokiKey = lastMovedEnemyKey;
+      }
+    }
+  }
+
+  // 直前の戦闘で勝利して生存した敵駒（高い戦闘力が確定）
+  let recentWinnerKey: string | null = null;
+  if (state.lastBattle) {
+    const lb = state.lastBattle;
+    const survivor = state.board[lb.row]?.[lb.col];
+    const enemyWon =
+      (lb.attackerSide === oppSide && lb.outcome === 'attackerWin') ||
+      (lb.attackerSide === bot.side && lb.outcome === 'defenderWin');
+    if (enemyWon && survivor && survivor.owner === oppSide) {
+      recentWinnerKey = `${lb.row},${lb.col}`;
+    }
+  }
+
+  const pieceValue: Record<GunjinPieceType, number> = {
+    taisho: 34,
+    chujo: 26,
+    shosho: 21,
+    hikoki: 20,
+    tank: 17,
+    taisa: 14,
+    chusa: 11,
+    shosa: 9,
+    kihei: 7,
+    taii: 6,
+    kohei: 13,
+    spy: 12,
+    jirai: 0,
+    gunki: 0,
+  };
+
+  // 指定マスへ1手後に攻撃可能な敵駒数と、隣接する味方支援駒数を概算（公開位置のみ使用）
+  const countNextTurnEnemyThreats = (
+    tr: number,
+    tc: number,
+    ignoreEnemyRow: number,
+    ignoreEnemyCol: number
+  ): number => {
+    let threats = 0;
+    const dirs: [number, number][] = [
+      [-1, 0],
+      [1, 0],
+      [0, -1],
+      [0, 1],
+    ];
+    for (const [dr, dc] of dirs) {
+      const nr = tr + dr;
+      const nc = tc + dc;
+      if (!inBounds(nr, nc)) continue;
+      if (dr !== 0 && crossesRiver(tr, nr) && !isBridgeCol(tc)) continue;
+      if (nr === ignoreEnemyRow && nc === ignoreEnemyCol) continue;
+      if (state.board[nr][nc]?.owner === oppSide) {
+        threats++;
+      }
+    }
+    // 敵の前進2マス（騎兵・戦車・工兵）からの直線圧力も軽く考慮
+    const oppForwardFrom = oppSide === 1 ? tr - 2 : tr + 2;
+    const oppMidRow = oppSide === 1 ? tr - 1 : tr + 1;
+    if (
+      inBounds(oppForwardFrom, tc) &&
+      inBounds(oppMidRow, tc) &&
+      state.board[oppMidRow][tc] === null &&
+      (!crossesRiver(oppForwardFrom, oppMidRow) || isBridgeCol(tc)) &&
+      (!crossesRiver(oppMidRow, tr) || isBridgeCol(tc)) &&
+      !(oppForwardFrom === ignoreEnemyRow && tc === ignoreEnemyCol) &&
+      state.board[oppForwardFrom][tc]?.owner === oppSide
+    ) {
+      threats += 0.5;
+    }
+    return threats;
+  };
+
+  const countFriendlySupport = (
+    tr: number,
+    tc: number,
+    fromRow: number,
+    fromCol: number
+  ): number => {
+    let support = 0;
+    const dirs: [number, number][] = [
+      [-1, 0],
+      [1, 0],
+      [0, -1],
+      [0, 1],
+    ];
+    for (const [dr, dc] of dirs) {
+      const nr = tr + dr;
+      const nc = tc + dc;
+      if (!inBounds(nr, nc)) continue;
+      if (nr === fromRow && nc === fromCol) continue;
+      if (dr !== 0 && crossesRiver(tr, nr) && !isBridgeCol(tc)) continue;
+      const ally = state.board[nr][nc];
+      if (ally && ally.owner === bot.side && ally.type !== 'jirai' && ally.type !== 'gunki') {
+        support++;
+      }
+    }
+    return support;
+  };
+
   let bestMove = moves[0];
   let bestScore = -Infinity;
 
   for (const m of moves) {
     const piece = state.board[m.fromRow][m.fromCol]!;
     const target = state.board[m.toRow][m.toCol];
+    const destKey = `${m.toRow},${m.toCol}`;
     let score = 0;
 
-    // 敵総司令部へ突入できるなら最優先
+    // 1. 敵総司令部の占領
     if (isHeadquarters(m.toRow, m.toCol, oppSide)) {
-      score += target ? 140 : 500;
+      if (!target) {
+        score += 650; // 空の敵総司令部なら即勝利！
+      } else {
+        score += piece.type === 'kohei' ? 200 : piece.type === 'taisho' ? 140 : 175;
+      }
     }
 
-    // 敵総司令部への距離が縮まる動きを評価
-    const curDist = Math.abs(m.fromRow - targetHqRow) + Math.min(Math.abs(m.fromCol - 2), Math.abs(m.fromCol - 3));
-    const nextDist = Math.abs(m.toRow - targetHqRow) + Math.min(Math.abs(m.toCol - 2), Math.abs(m.toCol - 3));
-    score += (curDist - nextDist) * 14;
+    // 2. 敵総司令部への前進
+    const curDist = hqDist(m.fromRow, m.fromCol, targetHqRow);
+    const nextDist = hqDist(m.toRow, m.toCol, targetHqRow);
+    score += (curDist - nextDist) * (difficulty === 'strongest' ? 15 : 13);
 
-    // 敵駒との衝突評価（Botも不完全情報なので相手の正体は見ずに自分の強さで判断）
-    if (target) {
-      const attackStrength: Record<GunjinPieceType, number> = {
-        taisho: 26,
-        chujo: 28,
-        shosho: 25,
-        hikoki: 24,
-        tank: 22,
-        taisa: 18,
-        chusa: 15,
-        shosa: 12,
-        kihei: 10,
-        taii: 8,
-        kohei: 16, // 地雷処理役として突撃価値あり
-        spy: 14,
-        jirai: 0,
-        gunki: 0,
-      };
-      score += attackStrength[piece.type] ?? 10;
-    }
-
-    // 橋の確保を少し優遇
+    // 3. 橋の確保・渡河
     if (isBridgeCol(m.toCol) && (m.toRow === 3 || m.toRow === 4)) {
-      score += 8;
+      score += difficulty === 'strongest' ? 16 : 14;
+    }
+    if (crossesRiver(m.fromRow, m.toRow) && !isOwnTerritory(m.toRow, bot.side)) {
+      score += 11;
     }
 
-    score += Math.random() * 5;
+    // 4. 自陣総司令部の防衛（自陣侵入・接近敵の迎撃）
+    if (urgentThreats.length > 0) {
+      if (target) {
+        const threatDist = hqDist(m.toRow, m.toCol, ownHqRow);
+        if (threatDist <= 2) {
+          // 危険な敵の迎撃: 中将・少将・大佐・戦車・飛行機で最優先迎撃
+          const interceptBonus =
+            piece.type === 'chujo' || piece.type === 'shosho'
+              ? 135
+              : piece.type === 'taisa' || piece.type === 'hikoki' || piece.type === 'tank'
+              ? 115
+              : piece.type === 'taisho'
+              ? 95
+              : piece.type === 'spy' && destKey === recentWinnerKey
+              ? 130
+              : 75;
+          score += interceptBonus + (3 - threatDist) * 28;
+        } else if (threatDist === 3) {
+          score += piece.type === 'taisho' ? 20 : 48;
+        }
+      } else if (criticalThreats.length > 0) {
+        // 攻撃できなくても自陣HQと脅威の間に割って入る防衛移動を高評価
+        const curOwnDist = hqDist(m.fromRow, m.fromCol, ownHqRow);
+        const nextOwnDist = hqDist(m.toRow, m.toCol, ownHqRow);
+        if (nextOwnDist < curOwnDist && nextOwnDist <= 2) {
+          score += (curOwnDist - nextOwnDist) * 22;
+        }
+        // 自陣HQ直前の防衛ポジションをみだりに空けない
+        if (curOwnDist <= 1 && nextOwnDist > 1) {
+          score -= difficulty === 'strongest' ? 48 : 30;
+        }
+      }
+    }
+
+    // 5. 敵駒への攻撃評価
+    if (target) {
+      const targetInOwnTerritory = isOwnTerritory(m.toRow, bot.side);
+      const targetInEnemyBack = isEnemyBackRow(m.toRow);
+      const targetDistToEnemyHq = hqDist(m.toRow, m.toCol, targetHqRow);
+      const targetIsMobile = targetInOwnTerritory || destKey === lastMovedEnemyKey;
+      const targetIsRecentWinner = destKey === recentWinnerKey;
+      const targetIsDeducedHikoki = destKey === deducedHikokiKey;
+
+      score += attackStrength[piece.type] ?? 10;
+
+      // 将官（特に大将・中将）の未知駒への盲目突撃を抑制
+      if (myScoutsAndOfficers >= 3 && !targetInOwnTerritory) {
+        if (piece.type === 'taisho') {
+          score -= difficulty === 'strongest' ? 48 : 38;
+        } else if (piece.type === 'chujo') {
+          score -= difficulty === 'strongest' ? 20 : 18;
+        }
+      }
+
+      if (difficulty === 'strongest') {
+        // 公開行動から飛行機と確定した敵へのマッチアップ
+        if (targetIsDeducedHikoki) {
+          if (piece.type === 'taisho' || piece.type === 'chujo' || piece.type === 'shosho') {
+            score += 58;
+          } else {
+            score -= 52;
+          }
+        }
+
+        // 未移動の敵後列（地雷・軍旗候補）には工兵をぶつけ、主力将官は温存
+        if (targetInEnemyBack && !targetIsMobile) {
+          if (piece.type === 'kohei') {
+            score += targetDistToEnemyHq <= 2 ? 56 : 40;
+          } else if (myKoheiCount > 0) {
+            if (piece.type === 'taisho') score -= 55;
+            else if (piece.type === 'chujo') score -= 34;
+            else if (piece.type === 'shosho' || piece.type === 'hikoki' || piece.type === 'tank') {
+              score -= 22;
+            }
+          }
+        }
+
+        // 戦闘で勝利済みの強敵: スパイで大将狙い、弱駒の特攻は回避
+        if (targetIsRecentWinner) {
+          if (piece.type === 'spy') {
+            score += 52;
+          } else if (piece.type === 'chujo' || piece.type === 'shosho') {
+            score += 24;
+          } else if (piece.type === 'taii' || piece.type === 'kihei' || piece.type === 'kohei') {
+            score -= 34;
+          }
+        }
+
+        // 大将はスパイの疑いがある未知の機動駒への単騎突撃を避ける（中将・少将がいれば任せる）
+        if (
+          piece.type === 'taisho' &&
+          targetIsMobile &&
+          !targetIsDeducedHikoki &&
+          myMidGenerals > 0
+        ) {
+          score -= 32;
+        }
+
+        // 序盤の斥候・中堅駒での偵察攻撃を優遇
+        if (
+          !targetIsRecentWinner &&
+          !targetIsDeducedHikoki &&
+          (piece.type === 'kihei' || piece.type === 'taii' || piece.type === 'shosa' || piece.type === 'tank')
+        ) {
+          score += 12;
+        }
+      } else {
+        // strong: 工兵の敵後列探索ボーナス
+        if (piece.type === 'kohei' && targetInEnemyBack) {
+          score += 24;
+        }
+      }
+    }
+
+    // 6. strongest 専用: 1手先反撃リスク評価 + 軍旗後方保護 + 大将保護
+    if (difficulty === 'strongest') {
+      const val = pieceValue[piece.type] ?? 8;
+      const enemyThreatsAtDest = countNextTurnEnemyThreats(
+        m.toRow,
+        m.toCol,
+        target ? m.toRow : -1,
+        target ? m.toCol : -1
+      );
+      const allySupportAtDest = countFriendlySupport(m.toRow, m.toCol, m.fromRow, m.fromCol);
+
+      // 高価値駒が味方支援なしで複数の敵に囲まれるマスへ突っ込むリスクを強く減点
+      if (enemyThreatsAtDest >= 2 && allySupportAtDest === 0) {
+        score -= val * 1.35 * (enemyThreatsAtDest - 0.8);
+      } else if (piece.type === 'taisho' && enemyThreatsAtDest >= 1 && allySupportAtDest === 0) {
+        score -= 26;
+      } else if (val >= 17 && enemyThreatsAtDest >= 1.5 && allySupportAtDest === 0) {
+        score -= val * 0.75;
+      }
+
+      // 味方支援のあるライン維持に微ボーナス
+      if (allySupportAtDest >= 1 && !target) {
+        score += 4;
+      }
+
+      // 自軍の軍旗の真後ろに強い駒がいる場合、むやみに動かして軍旗を弱体化させない
+      if (ownGunkiPos) {
+        const behindGunkiRow = bot.side === 0 ? ownGunkiPos.row + 1 : ownGunkiPos.row - 1;
+        if (m.fromRow === behindGunkiRow && m.fromCol === ownGunkiPos.col && val >= 14) {
+          score -= 20;
+        }
+      }
+    }
+
+    score += Math.random() * (difficulty === 'strongest' ? 0.4 : 2);
     if (score > bestScore) {
       bestScore = score;
       bestMove = m;

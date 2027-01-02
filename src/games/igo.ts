@@ -1,4 +1,5 @@
-import type { IgoRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, IgoRules, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type IgoCell = 0 | 1 | 2; // 0: 空, 1: 黒(先手), 2: 白(後手)
 
@@ -686,8 +687,127 @@ function getStarPointSet(n: number): Set<string> {
   return set;
 }
 
+function getIgoNow(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function simulateIgoPlacementFast(
+  board: IgoCell[][],
+  koPoint: { row: number; col: number } | null,
+  row: number,
+  col: number,
+  color: 1 | 2
+): { ok: boolean; capturedCount: number; nextBoard?: IgoCell[][] } {
+  const n = board.length;
+  if (row < 0 || row >= n || col < 0 || col >= n) return { ok: false, capturedCount: 0 };
+  if (board[row][col] !== 0) return { ok: false, capturedCount: 0 };
+  if (koPoint && koPoint.row === row && koPoint.col === col) return { ok: false, capturedCount: 0 };
+
+  const opp: 1 | 2 = color === 1 ? 2 : 1;
+  const nextBoard = cloneBoard(board);
+  nextBoard[row][col] = color;
+
+  let capturedCount = 0;
+  const checkedOpp = new Set<number>();
+
+  for (const [dr, dc] of ORTHO_DIRS) {
+    const nr = row + dr;
+    const nc = col + dc;
+    if (nr < 0 || nr >= n || nc < 0 || nc >= n) continue;
+    if (nextBoard[nr][nc] !== opp) continue;
+    const idx = nr * n + nc;
+    if (checkedOpp.has(idx)) continue;
+
+    const group = getGroupAndLiberties(nextBoard, nr, nc);
+    for (const s of group.stones) checkedOpp.add(s.row * n + s.col);
+    if (group.liberties === 0) {
+      for (const s of group.stones) {
+        nextBoard[s.row][s.col] = 0;
+        capturedCount++;
+      }
+    }
+  }
+
+  if (capturedCount === 0) {
+    const ownGroup = getGroupAndLiberties(nextBoard, row, col);
+    if (ownGroup.liberties === 0) return { ok: false, capturedCount: 0 };
+  }
+
+  return { ok: true, capturedCount, nextBoard };
+}
+
+function evaluateIgoTacticalHealth(
+  board: IgoCell[][],
+  botColor: 1 | 2
+): number {
+  const n = board.length;
+  const visited = new Uint8Array(n * n);
+  let score = 0;
+
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const cell = board[r][c];
+      if (cell === 0) continue;
+      const startIdx = r * n + c;
+      if (visited[startIdx]) continue;
+
+      const group = getGroupAndLiberties(board, r, c);
+      for (const s of group.stones) {
+        visited[s.row * n + s.col] = 1;
+      }
+
+      const size = group.stones.length;
+      const libs = group.liberties;
+      const isBot = cell === botColor;
+      let gVal = size * 10;
+
+      if (libs === 1) {
+        gVal -= isBot ? 60 + size * 34 : 50 + size * 28;
+      } else if (libs === 2) {
+        gVal -= isBot ? 14 + size * 4 : 11 + size * 3;
+      } else if (libs >= 4) {
+        gVal += Math.min(libs, 6) * 3;
+      }
+
+      score += isBot ? gVal : -gVal;
+    }
+  }
+
+  return score;
+}
+
+function isEmptyTriangleShape(
+  board: IgoCell[][],
+  r: number,
+  c: number,
+  color: 1 | 2
+): boolean {
+  const n = board.length;
+  const corners: readonly [number, number][] = [
+    [-1, -1],
+    [-1, 1],
+    [1, -1],
+    [1, 1],
+  ];
+  for (const [dr, dc] of corners) {
+    const r2 = r + dr;
+    const c2 = c + dc;
+    if (r2 < 0 || r2 >= n || c2 < 0 || c2 >= n) continue;
+    const a = board[r2][c];
+    const b = board[r][c2];
+    const d = board[r2][c2];
+    const ownCount = (a === color ? 1 : 0) + (b === color ? 1 : 0) + (d === color ? 1 : 0);
+    const emptyCount = (a === 0 ? 1 : 0) + (b === 0 ? 1 : 0) + (d === 0 ? 1 : 0);
+    if (ownCount === 2 && emptyCount === 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function computeIgoBotAction(
-  state: IgoInternalState
+  state: IgoInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
@@ -732,8 +852,21 @@ export function computeIgoBotAction(
     return info;
   };
 
-  let bestMove: { row: number; col: number } | null = null;
-  let bestScore = -Infinity;
+  // 難易度別の1手評価パラメータ
+  const isNormal = difficulty === 'normal';
+  const isStrongOrBetter = difficulty !== 'normal';
+
+  interface IgoScoredCandidate {
+    row: number;
+    col: number;
+    score: number;
+    captured: number;
+    nextBoard: IgoCell[][];
+    koPoint: { row: number; col: number } | null;
+    ownLibs: number;
+  }
+
+  const candidates: IgoScoredCandidate[] = [];
 
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
@@ -750,25 +883,30 @@ export function computeIgoBotAction(
 
       // 1. 相手石の打ち上げ
       if (captured > 0) {
-        score += 140 + captured * 45;
+        score += isNormal ? 85 + captured * 28 : 150 + captured * 50;
       }
 
-      // 2. 着手後の自分の連の呼吸点評価
+      // 2. 着手後の自分の連の呼吸点評価（強/最強は自アタリ回避を強化）
       const ownAfter = getGroupAndLiberties(res.nextBoard, r, c);
       if (ownAfter.liberties === 1) {
-        // 即アタリになる手は原則悪手（複数取り除く）
-        score -= captured >= 2 ? 15 : 95;
+        if (isNormal) {
+          score -= captured >= 2 ? 10 : 55;
+        } else {
+          score -= captured >= 2 ? 12 : 115 + (ownAfter.stones.length > 1 ? ownAfter.stones.length * 16 : 0);
+        }
       } else if (ownAfter.liberties === 2) {
         score += 10;
       } else {
-        score += Math.min(ownAfter.liberties, 5) * 6;
+        score += Math.min(ownAfter.liberties, 5) * (isNormal ? 5 : 7);
       }
 
-      // 3. 隣接する自分の連（アタリ回避・補強）＆相手の連（アタリ・ダメ詰め）
+      // 3. 隣接する自分の連（アタリ回避・補強・連絡）＆相手の連（アタリ・切断・ダメ詰め）
       const seenOwnBefore = new Set<GroupInfo>();
+      const seenOppBefore = new Set<GroupInfo>();
       const seenOppAfter = new Set<string>();
       let adjOwn = 0;
       let adjOpp = 0;
+      let rescuedLowLib = false;
 
       for (const [dr, dc] of ORTHO_DIRS) {
         const nr = r + dr;
@@ -782,30 +920,68 @@ export function computeIgoBotAction(
           if (!seenOwnBefore.has(gBefore)) {
             seenOwnBefore.add(gBefore);
             if (gBefore.liberties === 1 && ownAfter.liberties >= 2) {
-              // アタリを助ける手
-              score += 115 + gBefore.stones.length * 25;
+              rescuedLowLib = true;
+              score += isNormal
+                ? 70 + gBefore.stones.length * 14
+                : 125 + gBefore.stones.length * 28;
             } else if (gBefore.liberties === 2 && ownAfter.liberties >= 3) {
-              // 呼吸点を伸ばす手
-              score += 24;
+              rescuedLowLib = true;
+              score += isNormal ? 16 : 28;
             }
           }
         } else if (cellBefore === opp) {
           adjOpp++;
+          const gOppBefore = getBeforeGroup(nr, nc);
+          seenOppBefore.add(gOppBefore);
+
           if (res.nextBoard[nr][nc] === opp) {
             const oKey = coordKey(nr, nc);
             if (!seenOppAfter.has(oKey)) {
               const gAfter = getGroupAndLiberties(res.nextBoard, nr, nc);
               for (const s of gAfter.stones) seenOppAfter.add(coordKey(s.row, s.col));
               if (gAfter.liberties === 1) {
-                // 相手をアタリにする手
-                score += 65 + gAfter.stones.length * 14;
+                score += isNormal
+                  ? 40 + gAfter.stones.length * 8
+                  : 72 + gAfter.stones.length * 16;
               } else if (gAfter.liberties === 2) {
-                score += 22;
+                score += isNormal ? 14 : 25;
               } else {
                 score += 8;
               }
             }
           }
+        }
+      }
+
+      // 3b. strong / strongest: 3x3局所の連絡・切断・好形ボーナス
+      if (isStrongOrBetter) {
+        // 複数の自石連を連絡
+        if (seenOwnBefore.size >= 2 && ownAfter.liberties >= 2) {
+          score += rescuedLowLib ? 42 : 30;
+        }
+        // 複数の相手連を切断（割り込み・切り）
+        if (seenOppBefore.size >= 2 && ownAfter.liberties >= 2) {
+          score += 34;
+        }
+        // 斜め近傍（3x3）の連絡・カケツギ・ハネ形
+        let diagOwn = 0;
+        let diagOpp = 0;
+        for (const [dr, dc] of DIAG_DIRS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr < 0 || nr >= n || nc < 0 || nc >= n) continue;
+          const cell = state.board[nr][nc];
+          if (cell === color) diagOwn++;
+          else if (cell === opp) diagOpp++;
+        }
+        if (adjOpp >= 1 && diagOwn >= 1 && ownAfter.liberties >= 2) {
+          score += 12; // しっかり支えのあるハネ・押し
+        }
+        if (adjOwn === 0 && diagOwn >= 2 && diagOpp >= 1 && ownAfter.liberties >= 2) {
+          score += 14; // 虎口・カケツギの好形
+        }
+        if (adjOpp === 0 && captured === 0 && isEmptyTriangleShape(state.board, r, c, color)) {
+          score -= 12; // 空き三角の愚形を軽減
         }
       }
 
@@ -837,34 +1013,218 @@ export function computeIgoBotAction(
 
       // 6. 自分の石だけで固まりすぎた空き地（自陣詰め）を少し減点
       if (adjOwn >= 3 && adjOpp === 0 && captured === 0) {
-        score -= 24;
+        score -= isStrongOrBetter ? 30 : 24;
       }
 
-      // わずかなランダム揺らぎ
-      score += Math.random() * 4;
+      candidates.push({
+        row: r,
+        col: c,
+        score,
+        captured,
+        nextBoard: res.nextBoard,
+        koPoint: res.koPoint ?? null,
+        ownLibs: ownAfter.liberties,
+      });
+    }
+  }
 
-      if (score > bestScore) {
-        bestScore = score;
-        bestMove = { row: r, col: c };
+  if (candidates.length === 0) {
+    return { type: 'pass' };
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+
+  // --- normal: 弱めのアタリ/取り重み + pickScoredMove (noise ~22, topK 4) ---
+  if (difficulty === 'normal') {
+    const topScore = candidates[0].score;
+    if (state.consecutivePasses >= 1 && topScore < 42) {
+      return { type: 'pass' };
+    }
+    if (stoneCount >= Math.floor(n * n * 0.65) && topScore < 12) {
+      return { type: 'pass' };
+    }
+    const chosen = pickScoredMove(
+      candidates.slice(0, 12).map((c) => ({ move: { row: c.row, col: c.col }, score: c.score })),
+      'normal',
+      { normalNoise: 22, normalTopK: 4 }
+    );
+    return chosen ? { type: 'place', payload: chosen } : { type: 'pass' };
+  }
+
+  // --- strong: 強化1手読み（連絡・切断・自アタリ回避・最小ノイズ） ---
+  if (difficulty === 'strong') {
+    const topScore = candidates[0].score;
+    if (state.consecutivePasses >= 1 && topScore < 42) {
+      return { type: 'pass' };
+    }
+    if (stoneCount >= Math.floor(n * n * 0.65) && topScore < 12) {
+      return { type: 'pass' };
+    }
+    const chosen = pickScoredMove(
+      candidates.slice(0, 6).map((c) => ({ move: { row: c.row, col: c.col }, score: c.score })),
+      'strong',
+      { strongNoise: 5, strongTopK: 2 }
+    );
+    return chosen ? { type: 'place', payload: chosen } : { type: 'pass' };
+  }
+
+  // --- strongest: 上位10-14手を2手読み（相手の最善応手6-8手・予算~105ms）+ computeIgoScoreによる終盤精度 ---
+  const startTime = getIgoNow();
+  const deadline = startTime + 105;
+
+  const topCount = n === 9 ? 14 : n === 13 ? 12 : 10;
+  const replyLimit = n === 9 ? 8 : n === 13 ? 7 : 6;
+  const pool = candidates.slice(0, Math.min(topCount, candidates.length));
+
+  const rootTactical = evaluateIgoTacticalHealth(state.board, color);
+  const isEndgame = stoneCount >= Math.floor(n * n * 0.55) || state.consecutivePasses >= 1;
+  const baseSummary = isEndgame ? computeIgoScore(state.board, [], state.rules.komi) : null;
+  const baseLead = baseSummary
+    ? color === 1
+      ? baseSummary.blackTotal - baseSummary.whiteTotal
+      : baseSummary.whiteTotal - baseSummary.blackTotal
+    : 0;
+
+  // 盤上の既存アタリ呼吸点を事前収集（相手の反撃候補を漏らさないため）
+  const rootUrgentPoints: number[] = [];
+  const seenUrgent = new Uint8Array(n * n);
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (state.board[r][c] === 0) continue;
+      const g = getBeforeGroup(r, c);
+      if (g.liberties === 1) {
+        for (const k of g.libertyKeys) {
+          const [lr, lc] = k.split(',').map(Number);
+          const idx = lr * n + lc;
+          if (!seenUrgent[idx]) {
+            seenUrgent[idx] = 1;
+            rootUrgentPoints.push(idx);
+          }
+        }
       }
     }
   }
 
-  if (!bestMove) {
-    return { type: 'pass' };
+  let bestCand = pool[0];
+  let bestFinalScore = -Infinity;
+  let bestCandLead = baseLead;
+
+  for (let i = 0; i < pool.length; i++) {
+    const cand = pool[i];
+    if (i > 0 && getIgoNow() >= deadline) break;
+
+    // 相手の応手候補を収集（着手近傍＋アタリ呼吸点＋上位大場）
+    const replyPriorities = new Map<number, number>();
+    const bumpReply = (rr: number, cc: number, prio: number) => {
+      if (rr < 0 || rr >= n || cc < 0 || cc >= n) return;
+      if (cand.nextBoard[rr][cc] !== 0) return;
+      const idx = rr * n + cc;
+      const prev = replyPriorities.get(idx) ?? -1;
+      if (prio > prev) replyPriorities.set(idx, prio);
+    };
+
+    // 1. 自分の着手連の呼吸点（相手がアタリ・取りに来る手）
+    const ownGroupAfter = getGroupAndLiberties(cand.nextBoard, cand.row, cand.col);
+    const ownLibPrio = ownGroupAfter.liberties === 1 ? 150 : ownGroupAfter.liberties === 2 ? 85 : 42;
+    for (const k of ownGroupAfter.libertyKeys) {
+      const [lr, lc] = k.split(',').map(Number);
+      bumpReply(lr, lc, ownLibPrio);
+    }
+
+    // 2. 隣接する相手連の呼吸点（相手がアタリを逃げる手）
+    for (const [dr, dc] of ORTHO_DIRS) {
+      const nr = cand.row + dr;
+      const nc = cand.col + dc;
+      if (nr < 0 || nr >= n || nc < 0 || nc >= n) continue;
+      if (cand.nextBoard[nr][nc] === opp) {
+        const og = getGroupAndLiberties(cand.nextBoard, nr, nc);
+        const oppLibPrio = og.liberties === 1 ? 140 : og.liberties === 2 ? 75 : 35;
+        for (const k of og.libertyKeys) {
+          const [lr, lc] = k.split(',').map(Number);
+          bumpReply(lr, lc, oppLibPrio);
+        }
+      }
+    }
+
+    // 3. 着手点周囲の近傍（距離2以内）
+    for (let dr = -2; dr <= 2; dr++) {
+      for (let dc = -2; dc <= 2; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        const dist = Math.abs(dr) + Math.abs(dc);
+        bumpReply(cand.row + dr, cand.col + dc, dist === 1 ? 45 : dist === 2 ? 28 : 16);
+      }
+    }
+
+    // 4. 盤上の既存アタリ呼吸点・上位大場
+    for (const idx of rootUrgentPoints) {
+      bumpReply(Math.floor(idx / n), idx % n, 115);
+    }
+    for (let k = 0; k < Math.min(4, pool.length); k++) {
+      bumpReply(pool[k].row, pool[k].col, 32);
+    }
+
+    const sortedReplies = Array.from(replyPriorities.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, replyLimit * 2);
+
+    let worstTacticalDelta = evaluateIgoTacticalHealth(cand.nextBoard, color) - rootTactical + cand.captured * 58;
+    let checkedReplies = 0;
+
+    for (const [idx] of sortedReplies) {
+      if (checkedReplies >= replyLimit || getIgoNow() >= deadline) break;
+      const rr = Math.floor(idx / n);
+      const cc = idx % n;
+      if (isTrueEye(cand.nextBoard, rr, cc, opp)) continue;
+
+      const oppSim = simulateIgoPlacementFast(cand.nextBoard, cand.koPoint, rr, cc, opp);
+      if (!oppSim.ok || !oppSim.nextBoard) continue;
+      checkedReplies++;
+
+      const afterHealth = evaluateIgoTacticalHealth(oppSim.nextBoard, color);
+      const swing = (cand.captured - oppSim.capturedCount) * 58 + (afterHealth - rootTactical);
+      if (swing < worstTacticalDelta) {
+        worstTacticalDelta = swing;
+      }
+    }
+
+    let endgameBonus = 0;
+    let candLead = baseLead;
+    if (isEndgame) {
+      const candSummary = computeIgoScore(cand.nextBoard, [], state.rules.komi);
+      candLead = color === 1
+        ? candSummary.blackTotal - candSummary.whiteTotal
+        : candSummary.whiteTotal - candSummary.blackTotal;
+      endgameBonus = (candLead - baseLead) * 22;
+    }
+
+    const finalScore = cand.score * 0.58 + worstTacticalDelta * 0.65 + endgameBonus;
+    if (finalScore > bestFinalScore) {
+      bestFinalScore = finalScore;
+      bestCand = cand;
+      bestCandLead = candLead;
+    }
   }
 
-  // 相手がパスしていて、こちらにも大場（高スコア手）がなければパスで終局に同意
-  if (state.consecutivePasses >= 1 && bestScore < 42) {
-    return { type: 'pass' };
+  // 終盤・相手パス時の正確なパス判定（computeIgoScore ベース）
+  if (state.consecutivePasses >= 1) {
+    if (baseLead > 0 && bestCandLead <= baseLead && bestCand.captured === 0 && bestFinalScore < 52) {
+      return { type: 'pass' };
+    }
+    if (bestFinalScore < 20 && bestCandLead <= baseLead) {
+      return { type: 'pass' };
+    }
   }
 
-  // 終盤で有益な手がほぼ残っていない場合はパス
-  if (stoneCount >= Math.floor(n * n * 0.65) && bestScore < 12) {
-    return { type: 'pass' };
+  if (stoneCount >= Math.floor(n * n * 0.62)) {
+    if (bestCandLead <= baseLead - 0.5 && bestCand.captured === 0 && bestFinalScore < 28) {
+      return { type: 'pass' };
+    }
+    if (bestFinalScore < 10) {
+      return { type: 'pass' };
+    }
   }
 
-  return { type: 'place', payload: bestMove };
+  return { type: 'place', payload: { row: bestCand.row, col: bestCand.col } };
 }
 
 export function sanitizeIgoState(state: IgoInternalState, playerId: string): IgoClientState {

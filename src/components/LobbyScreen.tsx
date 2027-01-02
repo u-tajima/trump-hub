@@ -19,7 +19,14 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { GAME_REGISTRY } from '../games/registry';
-import type { GameId, GameRulesMap, LobbyState } from '../types/game';
+import {
+  CPU_DIFFICULTY_LABELS,
+  CPU_DIFFICULTY_OPTIONS,
+  type CpuDifficulty,
+  type GameId,
+  type GameRulesMap,
+  type LobbyState,
+} from '../types/game';
 import { useFavoriteGames } from '../utils/favorites';
 import { buildInviteUrl } from '../utils/roomCode';
 import { GameIcon } from './GameIcon';
@@ -34,6 +41,7 @@ interface LobbyScreenProps {
   isHost: boolean;
   onAddBot: () => void;
   onAddLocalPlayer: () => void;
+  onUpdateBotDifficulty: (playerId: string, difficulty: CpuDifficulty) => void;
   onRemovePlayer: (playerId: string) => void;
   onUpdateConfig: (gameId: GameId, rules: GameRulesMap[GameId]) => void;
   onStartGame: () => void;
@@ -47,6 +55,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   isHost,
   onAddBot,
   onAddLocalPlayer,
+  onUpdateBotDifficulty,
   onRemovePlayer,
   onUpdateConfig,
   onStartGame,
@@ -171,34 +180,62 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </div>
 
         <ul className="player-list">
-          {lobby.players.map((p) => (
-            <li key={p.id} className={`player-row ${p.id === myId ? 'is-me' : ''}`}>
-              <div className="player-row-left">
-                {p.isBot ? (
-                  <Bot size={18} className="text-amber" />
-                ) : p.isLocal ? (
-                  <Users size={18} className="text-sky" />
-                ) : (
-                  <User size={18} />
-                )}
-                <span className="player-name">{p.name}</span>
-                {p.isHost && <span className="badge host">HOST</span>}
-                {p.id === myId && <span className="badge me">あなた</span>}
-                {p.isLocal && <span className="badge local">ローカル</span>}
-                {p.isBot && <span className="badge bot">CPU</span>}
-              </div>
-              {isHost && p.id !== myId && (
-                <button
-                  type="button"
-                  className="icon-danger-btn"
-                  onClick={() => onRemovePlayer(p.id)}
-                  aria-label={`${p.name} を削除`}
-                >
-                  <Trash2 size={16} />
-                </button>
-              )}
-            </li>
-          ))}
+          {lobby.players.map((p) => {
+            const diff: CpuDifficulty = p.botDifficulty ?? 'normal';
+            return (
+              <li key={p.id} className={`player-row ${p.id === myId ? 'is-me' : ''} ${p.isBot ? 'is-bot' : ''}`}>
+                <div className="player-row-left">
+                  {p.isBot ? (
+                    <Bot size={18} className={`bot-icon-${diff}`} />
+                  ) : p.isLocal ? (
+                    <Users size={18} className="text-sky" />
+                  ) : (
+                    <User size={18} />
+                  )}
+                  <span className="player-name">{p.name}</span>
+                  {p.isHost && <span className="badge host">HOST</span>}
+                  {p.id === myId && <span className="badge me">あなた</span>}
+                  {p.isLocal && <span className="badge local">ローカル</span>}
+                  {p.isBot && !isHost && (
+                    <span className={`badge bot-diff-${diff}`}>
+                      {CPU_DIFFICULTY_LABELS[diff]}
+                    </span>
+                  )}
+                </div>
+                <div className="player-row-right">
+                  {p.isBot && isHost && (
+                    <div
+                      className="cpu-diff-segment"
+                      role="group"
+                      aria-label={`${p.name} の強さ`}
+                    >
+                      {CPU_DIFFICULTY_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`cpu-diff-btn diff-${opt.value} ${diff === opt.value ? 'active' : ''}`}
+                          aria-pressed={diff === opt.value}
+                          onClick={() => onUpdateBotDifficulty(p.id, opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {isHost && p.id !== myId && (
+                    <button
+                      type="button"
+                      className="icon-danger-btn"
+                      onClick={() => onRemovePlayer(p.id)}
+                      aria-label={`${p.name} を削除`}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       </section>
         </div>

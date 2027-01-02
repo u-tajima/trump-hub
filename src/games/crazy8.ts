@@ -1,7 +1,8 @@
 import type { Card, Suit } from '../types/card';
 import { SUIT_SYMBOLS, formatCardShort } from '../types/card';
-import type { Crazy8Rules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, Crazy8Rules, PlayerInfo } from '../types/game';
 import { createDeck, shuffle, sortCardsByRank } from '../utils/deck';
+import { pickScoredMove } from './botUtils';
 
 export type Crazy8Suit = Exclude<Suit, 'joker'>;
 
@@ -21,6 +22,7 @@ export interface Crazy8InternalState {
   direction: 1 | -1;
   turnIndex: number;
   pendingDraw: number;
+  playerMissingSuits?: Record<string, Crazy8Suit[]>;
   winnerId: string | null;
   phase: 'playing' | 'finished';
   lastLog: string;
@@ -144,6 +146,7 @@ export function initCrazy8(playersInfo: PlayerInfo[], rules: Crazy8Rules): Crazy
     direction: 1,
     turnIndex: 0,
     pendingDraw: 0,
+    playerMissingSuits: {},
     winnerId: null,
     phase: 'playing',
     lastLog: `ゲーム開始！場札は ${formatCardShort(firstCard)}（${players[0]?.name ?? ''} のターン）`,
@@ -183,6 +186,17 @@ export function applyCrazy8Action(
         ? `${current.name} が山札から1枚引きました`
         : `${current.name} は山札が空のためパスしました`;
 
+    const nextMissingSuits: Record<string, Crazy8Suit[]> = { ...(state.playerMissingSuits ?? {}) };
+    if (state.pendingDraw === 0) {
+      const prevList = nextMissingSuits[current.id] ?? [];
+      if (!prevList.includes(state.currentSuit)) {
+        nextMissingSuits[current.id] = [...prevList, state.currentSuit];
+      }
+    } else {
+      // +2以上の大量ドロー後は手札構成が変わるため欠損スート記録をリセット
+      nextMissingSuits[current.id] = [];
+    }
+
     return {
       state: {
         ...state,
@@ -190,6 +204,7 @@ export function applyCrazy8Action(
         deck,
         discardPile,
         pendingDraw: 0,
+        playerMissingSuits: nextMissingSuits,
         turnIndex: nextTurn,
         lastLog: log,
       },
@@ -274,6 +289,11 @@ export function applyCrazy8Action(
     const nextTurn = advanceIndex(state.turnIndex, step, nextDirection, n);
     const suffix = effectNotes.length > 0 ? `（${effectNotes.join(' / ')}）` : '';
 
+    const nextMissingSuits: Record<string, Crazy8Suit[]> = { ...(state.playerMissingSuits ?? {}) };
+    if (isValidSuit(card.suit) && nextMissingSuits[current.id]) {
+      nextMissingSuits[current.id] = nextMissingSuits[current.id].filter((s) => s !== card.suit);
+    }
+
     return {
       state: {
         ...state,
@@ -282,6 +302,7 @@ export function applyCrazy8Action(
         currentSuit: nextSuit,
         direction: nextDirection,
         pendingDraw: nextPendingDraw,
+        playerMissingSuits: nextMissingSuits,
         turnIndex: nextTurn,
         lastLog: `${current.name} が ${formatCardShort(card)} を出しました${suffix}`,
       },
@@ -320,7 +341,12 @@ export function sanitizeCrazy8State(
   };
 }
 
-function chooseBestSuitForBot(hand: Card[], excludeCardId: string): Crazy8Suit {
+function chooseBestSuitForBot(
+  hand: Card[],
+  excludeCardId: string,
+  preferredMissingSuits: Crazy8Suit[] = [],
+  missingWeight = 0
+): Crazy8Suit {
   const counts: Record<Crazy8Suit, number> = {
     spade: 0,
     heart: 0,
@@ -334,18 +360,54 @@ function chooseBestSuitForBot(hand: Card[], excludeCardId: string): Crazy8Suit {
     }
   }
   let best: Crazy8Suit = 'spade';
-  let bestCount = -1;
+  let bestScore = -Infinity;
   for (const s of VALID_SUITS) {
-    if (counts[s] > bestCount) {
-      bestCount = counts[s];
+    const sc = counts[s] * 18 + (preferredMissingSuits.includes(s) ? missingWeight : 0);
+    if (sc > bestScore) {
+      bestScore = sc;
       best = s;
     }
   }
   return best;
 }
 
+function evaluateRemainingConnectivity(remaining: Card[], nextSuit: Crazy8Suit, nextRank: number): number {
+  if (remaining.length === 0) return 500;
+  let score = 0;
+  // 次の場スート・場ランクに繋げられる枚数
+  let immediateFollowUps = 0;
+  for (const c of remaining) {
+    if (c.rank === 8 || c.suit === nextSuit || c.rank === nextRank) {
+      immediateFollowUps++;
+    }
+  }
+  score += immediateFollowUps * 16;
+
+  // 残り手札内の連結性（同スート・同ランクのリンク数が多いほど引き詰まりしにくい）
+  let isolatedCount = 0;
+  let linkEdges = 0;
+  for (let i = 0; i < remaining.length; i++) {
+    const a = remaining[i];
+    if (a.rank === 8) continue;
+    let deg = 0;
+    for (let j = 0; j < remaining.length; j++) {
+      if (i === j) continue;
+      const b = remaining[j];
+      if (b.rank === 8 || a.suit === b.suit || a.rank === b.rank) {
+        deg++;
+        if (j > i) linkEdges++;
+      }
+    }
+    if (deg === 0) isolatedCount++;
+  }
+  score += linkEdges * 7;
+  score -= isolatedCount * 14;
+  return score;
+}
+
 export function computeCrazy8BotAction(
-  state: Crazy8InternalState
+  state: Crazy8InternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } {
   const bot = state.players[state.turnIndex];
   const topCard = state.discardPile[state.discardPile.length - 1];
@@ -357,24 +419,188 @@ export function computeCrazy8BotAction(
     return { type: 'draw' };
   }
 
-  // 8以外の出せるカードを優先
-  const nonEights = playable.filter((c) => c.rank !== 8);
-  if (nonEights.length > 0) {
-    // 特殊カード（2 / J / Q）を優先的に活用
-    const scored = [...nonEights].sort((a, b) => {
-      const score = (c: Card) => {
-        if (c.rank === 2 && state.rules.drawTwoEnabled) return 30;
-        if (c.rank === 11 && state.rules.skipJackEnabled) return 20;
-        if (c.rank === 12 && state.rules.reverseQueenEnabled) return 18;
-        return 10;
-      };
-      return score(b) - score(a);
-    });
-    return { type: 'play', payload: { cardId: scored[0].id } };
+  // 残り1枚なら即上がり
+  if (bot.hand.length === 1) {
+    const last = playable[0];
+    if (last.rank === 8) {
+      return { type: 'play', payload: { cardId: last.id, chosenSuit: state.currentSuit } };
+    }
+    return { type: 'play', payload: { cardId: last.id } };
   }
 
-  // 8しかない場合は最も枚数の多いスートを指定して出す
-  const eight = playable[0];
-  const chosenSuit = chooseBestSuitForBot(bot.hand, eight.id);
-  return { type: 'play', payload: { cardId: eight.id, chosenSuit } };
+  const n = state.players.length;
+  const nextIdx = advanceIndex(state.turnIndex, 1, state.direction, n);
+  const prevIdx = advanceIndex(state.turnIndex, 1, state.direction === 1 ? -1 : 1, n);
+  const nextPlayer = state.players[nextIdx];
+  const prevPlayer = state.players[prevIdx];
+  const nextHandCount = nextPlayer?.hand.length ?? 99;
+  const prevHandCount = prevPlayer?.hand.length ?? 99;
+
+  // normal: 合法手の中からほぼランダムに選択（8の温存や次プレイヤー枚数の考慮は弱い）
+  if (difficulty === 'normal') {
+    const scoredNormal = playable.map((c) => {
+      let score = 20;
+      if (c.rank === 8) score -= 8; // わずかに8を控える程度
+      return { move: c, score };
+    });
+    const chosen =
+      pickScoredMove(scoredNormal, 'normal', { normalNoise: 30, normalTopK: playable.length }) ??
+      playable[0];
+    if (chosen.rank === 8) {
+      const remSuits = bot.hand
+        .filter((h) => h.id !== chosen.id && isValidSuit(h.suit))
+        .map((h) => h.suit as Crazy8Suit);
+      const suitPool = remSuits.length > 0 ? remSuits : [...VALID_SUITS];
+      const chosenSuit = suitPool[Math.floor(Math.random() * suitPool.length)];
+      return { type: 'play', payload: { cardId: chosen.id, chosenSuit } };
+    }
+    return { type: 'play', payload: { cardId: chosen.id } };
+  }
+
+  // strong: 8温存・手札最多スート優先・次プレイヤー<=3枚時の2/J/Q展開
+  if (difficulty === 'strong') {
+    const nonEights = playable.filter((c) => c.rank !== 8);
+    if (nonEights.length > 0) {
+      const suitCounts: Record<Crazy8Suit, number> = { spade: 0, heart: 0, diamond: 0, club: 0 };
+      for (const c of bot.hand) {
+        if (isValidSuit(c.suit)) suitCounts[c.suit]++;
+      }
+
+      const scored = nonEights.map((c) => {
+        let score = 10;
+        const cSuit = isValidSuit(c.suit) ? c.suit : state.currentSuit;
+        // 自分が多く持つスートに寄せる
+        score += (suitCounts[cSuit] - 1) * 9;
+
+        const isDrawTwo = c.rank === 2 && state.rules.drawTwoEnabled;
+        const isSkip = c.rank === 11 && state.rules.skipJackEnabled;
+        const isRev = c.rank === 12 && state.rules.reverseQueenEnabled;
+
+        if (nextHandCount <= 3) {
+          if (isDrawTwo) score += 45;
+          if (isSkip) score += 35;
+          if (isRev) score += n === 2 || prevHandCount > nextHandCount ? 32 : 12;
+        } else {
+          if (isDrawTwo) score += 16;
+          if (isSkip) score += 12;
+          if (isRev) score += 10;
+        }
+
+        // 残り2枚で手札に8があるなら通常札を出して8上がり確定
+        if (bot.hand.length === 2 && bot.hand.some((h) => h.id !== c.id && h.rank === 8)) {
+          score += 500;
+        }
+
+        return { move: c, score };
+      });
+
+      const chosen =
+        pickScoredMove(scored, 'strong', { strongNoise: 8, strongTopK: 2 }) ?? scored[0].move;
+      return { type: 'play', payload: { cardId: chosen.id } };
+    }
+
+    const eight = playable[0];
+    const chosenSuit = chooseBestSuitForBot(bot.hand, eight.id);
+    return { type: 'play', payload: { cardId: eight.id, chosenSuit } };
+  }
+
+  // strongest: 相手欠損スート追跡＋手札連結性評価＋2手コンボ勝利＋先制妨害（8スート切替 / 2 / J / Q）
+  const nextMissing = nextPlayer ? state.playerMissingSuits?.[nextPlayer.id] ?? [] : [];
+  const nextDangerous = nextHandCount <= 2;
+
+  const candidates: { move: { cardId: string; chosenSuit?: Crazy8Suit }; score: number }[] = [];
+
+  for (const c of playable) {
+    const remaining = bot.hand.filter((h) => h.id !== c.id);
+    const isDrawTwo = c.rank === 2 && state.rules.drawTwoEnabled;
+    const isSkip = c.rank === 11 && state.rules.skipJackEnabled;
+    const isRev = c.rank === 12 && state.rules.reverseQueenEnabled;
+    const givesImmediateExtraTurn = (isSkip || (isRev && n === 2)) && n === 2;
+
+    if (c.rank === 8) {
+      // 8は4スートすべての指定先を候補評価
+      for (const targetSuit of VALID_SUITS) {
+        let score = 0;
+
+        // 残り1枚が非8の時は、先に通常札を出して8を最終上がり札に温存する方が圧倒的に強い
+        if (remaining.length === 1) {
+          score -= 120;
+        } else {
+          // 温存コスト（ただし相手が残り2枚以下で欠損スートへ飛ばせるなら先制投入を強く評価）
+          const hitsMissing = nextMissing.includes(targetSuit);
+          if (nextDangerous && hitsMissing) {
+            score += 75;
+          } else if (nextDangerous && targetSuit !== state.currentSuit) {
+            score += 18;
+          } else {
+            score -= 55;
+          }
+        }
+
+        // 指定先スートの自分保有数・連結性・相手欠損スート
+        const myInSuit = remaining.filter((r) => r.rank !== 8 && r.suit === targetSuit).length;
+        score += myInSuit * 22;
+        score += evaluateRemainingConnectivity(remaining, targetSuit, 8);
+        if (nextMissing.includes(targetSuit)) {
+          score += nextDangerous ? 55 : nextHandCount <= 3 ? 28 : 16;
+        }
+
+        candidates.push({ move: { cardId: c.id, chosenSuit: targetSuit }, score });
+      }
+      continue;
+    }
+
+    const nextSuit: Crazy8Suit = isValidSuit(c.suit) ? c.suit : state.currentSuit;
+    let score = 0;
+
+    // 1. 2人戦での2手即勝ちコンボ（Jスキップ / Qリバース → 残り1枚がそのまま出せる）
+    if (givesImmediateExtraTurn && remaining.length === 1) {
+      const lastCard = remaining[0];
+      if (canPlayCrazy8Card(lastCard, c, nextSuit, 0, state.rules)) {
+        score += 50000;
+      }
+    }
+
+    // 2. 残り2枚で相方が「8」なら今この通常札を出して次ターン必勝
+    if (remaining.length === 1 && remaining[0].rank === 8) {
+      score += 20000;
+    }
+
+    // 3. 残り手札の連結性（孤立札を減らしフォローアップを最大化）
+    score += evaluateRemainingConnectivity(remaining, nextSuit, c.rank);
+
+    // 4. 相手（次手番）が引かされた欠損スートへの切り替え
+    if (nextMissing.includes(nextSuit)) {
+      score += nextDangerous ? 68 : nextHandCount <= 3 ? 34 : 20;
+    }
+
+    // 5. 特殊カード（+2 / J / Q）の戦術的タイミング
+    if (nextDangerous) {
+      if (isDrawTwo) score += 95;
+      if (isSkip) score += 80;
+      if (isRev) {
+        score += n === 2 ? 80 : prevHandCount > nextHandCount ? 72 : 18;
+      }
+    } else if (nextHandCount === 3) {
+      if (isDrawTwo) score += 45;
+      if (isSkip) score += 35;
+      if (isRev) score += n === 2 || prevHandCount > nextHandCount ? 32 : 8;
+    } else {
+      // まだ余裕がある時は、手札が少ない時に備えて強力な妨害札を少し温存しつつ、2人戦の連撃なら活用
+      if (isDrawTwo) score += 10;
+      if (isSkip) score += n === 2 ? 22 : 6;
+      if (isRev) score += n === 2 ? 22 : 4;
+    }
+
+    // 6. 自分の手札に他スートとの橋渡しがない単独スート札は早めに処分
+    const sameSuitLeft = remaining.filter((r) => r.rank !== 8 && r.suit === nextSuit).length;
+    if (sameSuitLeft > 0) {
+      score += Math.min(3, sameSuitLeft) * 10;
+    }
+
+    candidates.push({ move: { cardId: c.id }, score });
+  }
+
+  const chosen = pickScoredMove(candidates, 'strongest') ?? candidates[0].move;
+  return { type: 'play', payload: chosen };
 }

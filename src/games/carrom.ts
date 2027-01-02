@@ -1,4 +1,5 @@
-import type { CarromRules, PlayerInfo } from '../types/game';
+import type { CarromRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { byDifficulty } from './botUtils';
 
 export const CARROM_BOARD_SIZE = 1000;
 export const CARROM_WALL_INSET = 14;
@@ -773,31 +774,88 @@ export function sanitizeCarromState(
   };
 }
 
+interface CarromBotCandidate {
+  strikerX: number;
+  vx: number;
+  vy: number;
+  geoScore: number;
+  targetKey: string;
+}
+
+function simulateCarromBotShot(
+  basePieces: readonly CarromPiece[],
+  baselineY: number,
+  strikerX: number,
+  vx: number,
+  vy: number
+): {
+  pieces: CarromPiece[];
+  pocketedIds: string[];
+  strikerPocketed: boolean;
+} {
+  const simPieces = clonePieces(basePieces as CarromPiece[]).map((p) => ({ ...p, vx: 0, vy: 0 }));
+  const simStriker: CarromStriker = {
+    x: strikerX,
+    y: baselineY,
+    vx,
+    vy,
+    pocketed: false,
+  };
+  const pocketedIds: string[] = [];
+  let strikerPocketed = false;
+
+  for (let i = 0; i < CARROM_MAX_STEPS; i++) {
+    const res = simulateCarromStep(simPieces, simStriker);
+    if (res.newlyPocketedIds.length > 0) pocketedIds.push(...res.newlyPocketedIds);
+    if (res.strikerNewlyPocketed) strikerPocketed = true;
+    if (!res.moving) break;
+  }
+
+  return { pieces: simPieces, pocketedIds, strikerPocketed };
+}
+
 /**
  * 生存している自色パックと最寄りポケットの直線上を狙ってストライカー位置と初速を計算するBot
  */
 export function computeCarromBotAction(
-  state: CarromInternalState
+  state: CarromInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const shooterIndex = state.turnIndex;
   const shooter = state.players[shooterIndex];
+  const oppColor: 'white' | 'black' = shooter.color === 'white' ? 'black' : 'white';
   const baselineY = getCarromBaselineY(shooterIndex);
 
   const ownPieces = state.pieces.filter((p) => !p.pocketed && p.color === shooter.color);
   const queen = state.pieces.find((p) => p.color === 'queen' && !p.pocketed);
+  const mustCoverQueen = state.queenPendingBy === shooter.id;
+  const mustPocketQueenFirst = !mustCoverQueen && Boolean(queen) && ownPieces.length === 1;
 
-  const targets: CarromPiece[] = [...ownPieces];
-  if (queen && (ownPieces.length <= 2 || state.queenPendingBy === null)) {
-    // 終盤や空きがあればクイーンも候補に含める
-    if (ownPieces.length === 0 || ownPieces.length <= 3) {
-      targets.push(queen);
+  const targets: CarromPiece[] = [];
+  if (mustCoverQueen) {
+    // クイーンカバー待ちのときは自色パックのみを狙う
+    targets.push(...ownPieces);
+  } else {
+    targets.push(...ownPieces);
+    if (queen) {
+      if (difficulty === 'normal') {
+        if (ownPieces.length <= 3) targets.push(queen);
+      } else {
+        // strong / strongest は序盤でもチャンスがあればクイーンを狙える
+        if (ownPieces.length <= 5 || state.queenPendingBy === null) {
+          targets.push(queen);
+        }
+      }
     }
   }
 
   if (targets.length === 0) return null;
 
   const activePieces = state.pieces.filter((p) => !p.pocketed);
+  const baselineStep = byDifficulty(difficulty, 140, 55, 45);
+  const maxAngleJitterDeg = byDifficulty(difficulty, 3.6, 1.4, 0.35);
+  const speedJitterFrac = byDifficulty(difficulty, 0.09, 0.035, 0.01);
 
   const countObstacles = (
     x1: number,
@@ -824,13 +882,13 @@ export function computeCarromBotAction(
     return count;
   };
 
-  let bestScore = -Infinity;
-  let bestShot: { strikerX: number; vx: number; vy: number } | null = null;
-
   const ghostOffset = CARROM_PIECE_RADIUS + CARROM_STRIKER_RADIUS - 1;
+  // ターゲット×ポケットごとに最良の幾何候補を収集
+  const bestByPair = new Map<string, CarromBotCandidate>();
 
   for (const target of targets) {
-    for (const pocket of CARROM_POCKETS) {
+    for (let pIdx = 0; pIdx < CARROM_POCKETS.length; pIdx++) {
+      const pocket = CARROM_POCKETS[pIdx];
       const toPocketX = pocket.x - target.x;
       const toPocketY = pocket.y - target.y;
       const distToPocket = Math.hypot(toPocketX, toPocketY);
@@ -842,7 +900,6 @@ export function computeCarromBotAction(
       const ghostX = target.x - dirX * ghostOffset;
       const ghostY = target.y - dirY * ghostOffset;
 
-      // ベースラインとの直線交点を最優先候補に
       const candidateXs: number[] = [];
       if (Math.abs(dirY) > 0.15) {
         const t = (baselineY - ghostY) / dirY;
@@ -851,7 +908,7 @@ export function computeCarromBotAction(
           candidateXs.push(idealX);
         }
       }
-      for (let x = CARROM_BASELINE_MIN_X; x <= CARROM_BASELINE_MAX_X; x += 95) {
+      for (let x = CARROM_BASELINE_MIN_X; x <= CARROM_BASELINE_MAX_X; x += baselineStep) {
         candidateXs.push(x);
       }
 
@@ -864,6 +921,8 @@ export function computeCarromBotAction(
         CARROM_PIECE_RADIUS * 1.85
       );
 
+      const pairKey = `${target.id}:${pIdx}`;
+
       for (const rawX of candidateXs) {
         const sx = resolveCarromStrikerX(state.pieces, rawX, baselineY);
         const shotDx = ghostX - sx;
@@ -874,9 +933,8 @@ export function computeCarromBotAction(
         const shotDirX = shotDx / shotDist;
         const shotDirY = shotDy / shotDist;
 
-        // 撃つ方向とポケット方向の内積（1に近いほど真っ直ぐ）
         const alignment = shotDirX * dirX + shotDirY * dirY;
-        if (alignment < 0.35) continue;
+        if (alignment < (difficulty === 'normal' ? 0.35 : 0.32)) continue;
 
         const pathObstacles = countObstacles(
           sx,
@@ -887,26 +945,40 @@ export function computeCarromBotAction(
           CARROM_STRIKER_RADIUS + CARROM_PIECE_RADIUS - 3
         );
 
-        const queenWeight = target.color === 'queen' && ownPieces.length <= 2 ? 18 : 0;
+        let queenWeight = 0;
+        if (target.color === 'queen') {
+          if (mustPocketQueenFirst) queenWeight = 45;
+          else if (ownPieces.length <= 2) queenWeight = 22;
+          else if (difficulty !== 'normal') queenWeight = 12;
+        } else if (mustCoverQueen && difficulty !== 'normal') {
+          // クイーンカバー時はクリーンで確実な自色ポケットを最優先
+          queenWeight = pathObstacles === 0 && pocketObstacles === 0 ? 35 : 10;
+        } else if (mustPocketQueenFirst && difficulty !== 'normal') {
+          // クイーン未獲得で残り1個の自色だけを落とすとペナルティなので抑える
+          queenWeight = -40;
+        }
+
         const score =
           alignment * 100 -
-          pathObstacles * 48 -
-          pocketObstacles * 55 -
+          pathObstacles * (mustCoverQueen ? 60 : 48) -
+          pocketObstacles * (mustCoverQueen ? 65 : 55) -
           distToPocket * 0.05 -
           shotDist * 0.03 +
           queenWeight;
 
-        if (score > bestScore) {
-          bestScore = score;
+        const prev = bestByPair.get(pairKey);
+        if (!prev || score > prev.geoScore) {
           const basePower = Math.min(
             CARROM_MAX_SHOT_SPEED * 0.92,
-            Math.max(18, (shotDist + distToPocket * 0.85) * 0.033 / Math.max(0.5, alignment))
+            Math.max(18, ((shotDist + distToPocket * 0.85) * 0.033) / Math.max(0.5, alignment))
           );
-          bestShot = {
+          bestByPair.set(pairKey, {
             strikerX: sx,
             vx: shotDirX * basePower,
             vy: shotDirY * basePower,
-          };
+            geoScore: score,
+            targetKey: pairKey,
+          });
         }
       }
     }
@@ -915,10 +987,9 @@ export function computeCarromBotAction(
   const applyHumanJitter = (shot: { strikerX: number; vx: number; vy: number }) => {
     const baseSpeed = Math.hypot(shot.vx, shot.vy);
     const baseAngle = Math.atan2(shot.vy, shot.vx);
-    // 人間らしい自然な角度ブレ（±2.2度）と速度ブレ（±5%）
-    const maxAngleJitterRad = (2.2 * Math.PI) / 180;
+    const maxAngleJitterRad = (maxAngleJitterDeg * Math.PI) / 180;
     const angleJitter = (Math.random() - 0.5) * 2 * maxAngleJitterRad;
-    const speedScale = 0.95 + Math.random() * 0.1;
+    const speedScale = 1 + (Math.random() - 0.5) * 2 * speedJitterFrac;
     const clampedSpeed = Math.max(
       CARROM_MIN_SHOT_SPEED,
       Math.min(CARROM_MAX_SHOT_SPEED, baseSpeed * speedScale)
@@ -931,8 +1002,130 @@ export function computeCarromBotAction(
     };
   };
 
-  if (bestShot) {
-    return { type: 'shoot', payload: applyHumanJitter(bestShot) };
+  const sortedCandidates = Array.from(bestByPair.values()).sort((a, b) => b.geoScore - a.geoScore);
+
+  // ===== NORMAL: 上位2〜3件の幾何候補からランダム選択 =====
+  if (difficulty === 'normal') {
+    if (sortedCandidates.length > 0) {
+      const topK = Math.min(3, sortedCandidates.length);
+      const chosen = sortedCandidates[Math.floor(Math.random() * topK)];
+      return { type: 'shoot', payload: applyHumanJitter(chosen) };
+    }
+  }
+
+  // ===== STRONG: 高精度幾何探索（クイーンカバー優先） =====
+  if (difficulty === 'strong') {
+    if (sortedCandidates.length > 0) {
+      return { type: 'shoot', payload: applyHumanJitter(sortedCandidates[0]) };
+    }
+  }
+
+  // ===== STRONGEST: 上位6〜8候補を実物理シミュレーション検証 =====
+  if (difficulty === 'strongest' && sortedCandidates.length > 0) {
+    const startTime = Date.now();
+    const deadline = startTime + 90;
+    const topGeo = sortedCandidates.slice(0, 8);
+
+    const nearestPocketDist = (x: number, y: number): number => {
+      let minD = Infinity;
+      for (const p of CARROM_POCKETS) {
+        const d = Math.hypot(x - p.x, y - p.y);
+        if (d < minD) minD = d;
+      }
+      return minD;
+    };
+
+    // ショット前の自色/敵色のポケット距離総和（ノーポケット時の展開評価用）
+    let beforeOwnDist = 0;
+    let beforeOppDist = 0;
+    for (const p of activePieces) {
+      if (p.color === shooter.color) beforeOwnDist += nearestPocketDist(p.x, p.y);
+      else if (p.color === oppColor) beforeOppDist += nearestPocketDist(p.x, p.y);
+    }
+
+    let bestSimScore = -Infinity;
+    let bestSimShot: { strikerX: number; vx: number; vy: number } = topGeo[0];
+
+    for (let idx = 0; idx < topGeo.length; idx++) {
+      const cand = topGeo[idx];
+      const baseSpeed = Math.hypot(cand.vx, cand.vy);
+      if (baseSpeed < CARROM_MIN_SHOT_SPEED) continue;
+      const ux = cand.vx / baseSpeed;
+      const uy = cand.vy / baseSpeed;
+
+      // 上位4候補は2スピード、残りは1スピードで実物理検証
+      const speedMults = idx < 4 ? [1.0, 1.14] : [1.0];
+
+      for (const mult of speedMults) {
+        if (Date.now() > deadline) break;
+        const speed = Math.min(CARROM_MAX_SHOT_SPEED * 0.96, Math.max(15, baseSpeed * mult));
+        const vx = ux * speed;
+        const vy = uy * speed;
+
+        const sim = simulateCarromBotShot(state.pieces, baselineY, cand.strikerX, vx, vy);
+        const pocketSet = new Set(sim.pocketedIds);
+
+        let ownPocketed = 0;
+        let oppPocketed = 0;
+        let queenPocketed = false;
+        let ownLeftAfter = 0;
+        let afterOwnDist = 0;
+        let afterOppDist = 0;
+
+        for (const p of sim.pieces) {
+          if (pocketSet.has(p.id)) {
+            if (p.color === shooter.color) ownPocketed++;
+            else if (p.color === oppColor) oppPocketed++;
+            else if (p.color === 'queen') queenPocketed = true;
+          }
+          if (!p.pocketed) {
+            if (p.color === shooter.color) {
+              ownLeftAfter++;
+              afterOwnDist += nearestPocketDist(p.x, p.y);
+            } else if (p.color === oppColor) {
+              afterOppDist += nearestPocketDist(p.x, p.y);
+            }
+          }
+        }
+
+        let simScore = cand.geoScore * 0.35;
+        if (sim.strikerPocketed) {
+          simScore -= 5000;
+        } else {
+          // クイーンカバー成功は最優先
+          if (mustCoverQueen && ownPocketed > 0) {
+            simScore += 1800;
+          } else if (mustCoverQueen && ownPocketed === 0) {
+            simScore -= 900;
+          }
+
+          simScore += ownPocketed * 1200;
+          simScore -= oppPocketed * 680;
+
+          if (queenPocketed) {
+            simScore += ownPocketed > 0 || ownLeftAfter === 0 ? 2200 : 1450;
+          }
+
+          // クイーン未獲得での最終自色パック落下ペナルティを回避
+          const queenStillOnBoard = Boolean(queen) && !queenPocketed && !mustCoverQueen;
+          if (queenStillOnBoard && ownLeftAfter === 0) {
+            simScore -= 1800;
+          }
+
+          // 展開改善スコア（ノーポケット時でも自色を有利位置へ運ぶ）
+          if (ownPocketed === 0 && !queenPocketed) {
+            simScore += (beforeOwnDist - afterOwnDist) * 0.25 - (beforeOppDist - afterOppDist) * 0.2;
+          }
+        }
+
+        if (simScore > bestSimScore) {
+          bestSimScore = simScore;
+          bestSimShot = { strikerX: cand.strikerX, vx, vy };
+        }
+      }
+    }
+
+    return { type: 'shoot', payload: applyHumanJitter(bestSimShot) };
   }
 
   // フォールバック: 自色パックの1つに向かってブレイクショット

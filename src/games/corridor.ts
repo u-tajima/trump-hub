@@ -1,4 +1,5 @@
-import type { CorridorRules, PlayerInfo } from '../types/game';
+import type { CorridorRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export interface CorridorCoord {
   row: number;
@@ -528,16 +529,224 @@ export function sanitizeCorridorState(
   };
 }
 
+/**
+ * 最短経路上のセル座標一覧を抽出（start〜ゴールセルを含む）
+ */
+function extractShortestPathCells(
+  n: number,
+  hWalls: boolean[][],
+  vWalls: boolean[][],
+  start: CorridorCoord,
+  goalMode: CorridorGoalMode,
+  side: CorridorSide
+): CorridorCoord[] | null {
+  if (isCorridorGoalCell(n, goalMode, side, start)) return [{ ...start }];
+
+  const total = n * n;
+  const visited = new Uint8Array(total);
+  const parent = new Int16Array(total);
+  parent.fill(-1);
+  const queueR = new Int8Array(total);
+  const queueC = new Int8Array(total);
+
+  let head = 0;
+  let tail = 0;
+  const startIdx = start.row * n + start.col;
+  visited[startIdx] = 1;
+  queueR[tail] = start.row;
+  queueC[tail] = start.col;
+  tail++;
+
+  while (head < tail) {
+    const r = queueR[head];
+    const c = queueC[head];
+    const curIdx = r * n + c;
+    head++;
+
+    for (const [dr, dc] of ORTHO_DIRS) {
+      const nr = r + dr;
+      const nc = c + dc;
+      if (!inBoard(n, nr, nc)) continue;
+      const idx = nr * n + nc;
+      if (visited[idx]) continue;
+      if (isBlockedByWall(n, hWalls, vWalls, r, c, nr, nc)) continue;
+      parent[idx] = curIdx;
+      if (isCorridorGoalCell(n, goalMode, side, { row: nr, col: nc })) {
+        const path: CorridorCoord[] = [];
+        let cur = idx;
+        while (cur !== -1) {
+          const pr = Math.floor(cur / n);
+          const pc = cur - pr * n;
+          path.push({ row: pr, col: pc });
+          cur = parent[cur];
+        }
+        path.reverse();
+        return path;
+      }
+      visited[idx] = 1;
+      queueR[tail] = nr;
+      queueC[tail] = nc;
+      tail++;
+    }
+  }
+
+  return null;
+}
+
+type CorridorBotActionCandidate =
+  | { type: 'move'; payload: { row: number; col: number } }
+  | { type: 'placeWall'; payload: { orientation: 'h' | 'v'; row: number; col: number } };
+
+/**
+ * ターゲットの最短経路セルや既存壁に隣接する合法壁から上位 limit 個を抽出
+ */
+function getTopWallCandidates(
+  n: number,
+  hWalls: boolean[][],
+  vWalls: boolean[][],
+  players: CorridorPlayerState[],
+  goalMode: CorridorGoalMode,
+  actorIdx: number,
+  targetIdx: number,
+  limit: number
+): { orientation: 'h' | 'v'; row: number; col: number; gain: number }[] {
+  const wallN = n - 1;
+  const mark = new Uint8Array(wallN * wallN);
+
+  const markAroundCell = (r: number, c: number) => {
+    for (let dr = -1; dr <= 0; dr++) {
+      for (let dc = -1; dc <= 0; dc++) {
+        const wr = r + dr;
+        const wc = c + dc;
+        if (wr >= 0 && wr < wallN && wc >= 0 && wc < wallN) {
+          mark[wr * wallN + wc] = 1;
+        }
+      }
+    }
+  };
+
+  const target = players[targetIdx];
+  const path = extractShortestPathCells(n, hWalls, vWalls, target.pos, goalMode, target.side);
+  if (path) {
+    for (const cell of path) {
+      markAroundCell(cell.row, cell.col);
+    }
+  } else {
+    markAroundCell(target.pos.row, target.pos.col);
+  }
+
+  // 既存の壁に隣接する座標も候補に含める（連結・封じ込め用）
+  for (let r = 0; r < wallN; r++) {
+    for (let c = 0; c < wallN; c++) {
+      if (!hWalls[r][c] && !vWalls[r][c]) continue;
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          const wr = r + dr;
+          const wc = c + dc;
+          if (wr >= 0 && wr < wallN && wc >= 0 && wc < wallN) {
+            mark[wr * wallN + wc] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  const curActorDist =
+    shortestPathToGoal(n, hWalls, vWalls, players[actorIdx].pos, goalMode, players[actorIdx].side) ??
+    99;
+  const curTargetDist =
+    shortestPathToGoal(n, hWalls, vWalls, target.pos, goalMode, target.side) ?? 99;
+  const curDiff = curTargetDist - curActorDist;
+
+  const candidates: { orientation: 'h' | 'v'; row: number; col: number; gain: number }[] = [];
+
+  for (let r = 0; r < wallN; r++) {
+    for (let c = 0; c < wallN; c++) {
+      if (!mark[r * wallN + c]) continue;
+      if (hWalls[r][c] || vWalls[r][c]) continue;
+
+      for (const orientation of ['h', 'v'] as const) {
+        if (orientation === 'h') {
+          if ((c > 0 && hWalls[r][c - 1]) || (c < wallN - 1 && hWalls[r][c + 1])) continue;
+          hWalls[r][c] = true;
+        } else {
+          if ((r > 0 && vWalls[r - 1][c]) || (r < wallN - 1 && vWalls[r + 1][c])) continue;
+          vWalls[r][c] = true;
+        }
+
+        let allReachable = true;
+        let newActorDist = 99;
+        let newTargetDist = 99;
+        for (let i = 0; i < players.length; i++) {
+          const d = shortestPathToGoal(n, hWalls, vWalls, players[i].pos, goalMode, players[i].side);
+          if (d === null) {
+            allReachable = false;
+            break;
+          }
+          if (i === actorIdx) newActorDist = d;
+          if (i === targetIdx) newTargetDist = d;
+        }
+
+        if (orientation === 'h') hWalls[r][c] = false;
+        else vWalls[r][c] = false;
+
+        if (!allReachable) continue;
+        if (newTargetDist <= curTargetDist) continue;
+
+        const gain = newTargetDist - newActorDist - curDiff;
+        const prox =
+          Math.abs(r - target.pos.row) + Math.abs(c - target.pos.col) <= 2 ? 0.25 : 0;
+        candidates.push({ orientation, row: r, col: c, gain: gain + prox });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.gain - a.gain);
+  return candidates.slice(0, limit);
+}
+
+function evaluateCorridorStrongest(
+  n: number,
+  hWalls: boolean[][],
+  vWalls: boolean[][],
+  players: CorridorPlayerState[],
+  goalMode: CorridorGoalMode,
+  botIdx: number
+): number {
+  const bot = players[botIdx];
+  const myDist = shortestPathToGoal(n, hWalls, vWalls, bot.pos, goalMode, bot.side) ?? 99;
+  if (myDist === 0) return 10000;
+
+  let minOppDist = 99;
+  let leadOppWalls = 0;
+  for (let i = 0; i < players.length; i++) {
+    if (i === botIdx) continue;
+    const d = shortestPathToGoal(n, hWalls, vWalls, players[i].pos, goalMode, players[i].side) ?? 99;
+    if (d < minOppDist || (d === minOppDist && players[i].wallsLeft > leadOppWalls)) {
+      minOppDist = d;
+      leadOppWalls = players[i].wallsLeft;
+    }
+  }
+  if (minOppDist === 0) return -10000;
+
+  const mid = Math.floor(n / 2);
+  const centerTie = -(Math.abs(bot.pos.row - mid) + Math.abs(bot.pos.col - mid)) * 0.05;
+
+  return (minOppDist - myDist) * 12 + (bot.wallsLeft - leadOppWalls) * 3.5 + centerTie;
+}
+
 export function computeCorridorBotAction(
-  state: CorridorInternalState
+  state: CorridorInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
-  const bot = state.players[state.turnIndex];
+  const botIdx = state.turnIndex;
+  const bot = state.players[botIdx];
   if (!bot?.isBot) return null;
 
   const n = state.boardSize;
   const mid = Math.floor(n / 2);
-  const others = state.players.filter((_, idx) => idx !== state.turnIndex);
+  const others = state.players.filter((_, idx) => idx !== botIdx);
   const legalMoves = getValidPawnMoves(
     n,
     state.hWalls,
@@ -547,7 +756,7 @@ export function computeCorridorBotAction(
   );
   if (legalMoves.length === 0) return null;
 
-  // 1. 即ゴールできるなら迷わず移動
+  // 1. 即ゴールできるなら全難易度で迷わず移動
   const winMove = legalMoves.find((m) => isCorridorGoalCell(n, state.goalMode, bot.side, m));
   if (winMove) {
     return { type: 'move', payload: { row: winMove.row, col: winMove.col } };
@@ -557,93 +766,314 @@ export function computeCorridorBotAction(
     shortestPathToGoal(n, state.hWalls, state.vWalls, bot.pos, state.goalMode, bot.side) ?? 99;
 
   // 最もゴールに近いライバルを特定
-  let leadOpp = others[0];
+  let leadOppIdx = botIdx === 0 ? 1 : 0;
   let curLeadOppDist = 99;
-  for (const o of others) {
+  for (let i = 0; i < state.players.length; i++) {
+    if (i === botIdx) continue;
+    const o = state.players[i];
     const d = shortestPathToGoal(n, state.hWalls, state.vWalls, o.pos, state.goalMode, o.side) ?? 99;
     if (d < curLeadOppDist) {
       curLeadOppDist = d;
-      leadOpp = o;
+      leadOppIdx = i;
     }
   }
+  const leadOpp = state.players[leadOppIdx];
   const curDiff = curLeadOppDist - curMyDist;
 
-  // 最短経路へ進む最良の駒移動候補を算出
-  let bestMove = legalMoves[0];
-  let bestMoveScore = Infinity;
-  for (const m of legalMoves) {
-    const d = shortestPathToGoal(n, state.hWalls, state.vWalls, m, state.goalMode, bot.side) ?? 99;
-    const centerBias = (Math.abs(m.col - mid) + Math.abs(m.row - mid)) * 0.03;
-    const score = d + centerBias + Math.random() * 0.02;
-    if (score < bestMoveScore) {
-      bestMoveScore = score;
-      bestMove = m;
-    }
-  }
+  // 2. normal: 最短経路方向へ軽めのノイズ付き移動。相手距離 <= 2 かつ net gain >= 3 のときのみ壁配置
+  if (difficulty === 'normal') {
+    if (bot.wallsLeft > 0 && leadOpp && curLeadOppDist <= 2) {
+      const hCopy = cloneGrid(state.hWalls);
+      const vCopy = cloneGrid(state.vWalls);
+      const wallN = n - 1;
+      let bestWall: { orientation: 'h' | 'v'; row: number; col: number } | null = null;
+      let bestGain = 2.99;
 
-  // 2. 壁が残っていてトップ走者が有利またはゴール目前のとき、最も遠回りさせる壁を検討
-  if (bot.wallsLeft > 0 && leadOpp && (curLeadOppDist <= curMyDist || curLeadOppDist <= 3)) {
-    const hCopy = cloneGrid(state.hWalls);
-    const vCopy = cloneGrid(state.vWalls);
-    const wallN = n - 1;
-
-    let bestWall: { orientation: 'h' | 'v'; row: number; col: number } | null = null;
-    let bestWallGain = 0;
-
-    for (const orientation of ['h', 'v'] as const) {
-      for (let r = 0; r < wallN; r++) {
-        for (let c = 0; c < wallN; c++) {
-          if (hCopy[r][c] || vCopy[r][c]) continue;
-          if (orientation === 'h') {
-            if ((c > 0 && hCopy[r][c - 1]) || (c < wallN - 1 && hCopy[r][c + 1])) continue;
-            hCopy[r][c] = true;
-          } else {
-            if ((r > 0 && vCopy[r - 1][c]) || (r < wallN - 1 && vCopy[r + 1][c])) continue;
-            vCopy[r][c] = true;
-          }
-
-          let allReachable = true;
-          let newMyDist = 99;
-          let newMinOppDist = 99;
-          for (const p of state.players) {
-            const d = shortestPathToGoal(n, hCopy, vCopy, p.pos, state.goalMode, p.side);
-            if (d === null) {
-              allReachable = false;
-              break;
+      for (const orientation of ['h', 'v'] as const) {
+        for (let r = 0; r < wallN; r++) {
+          for (let c = 0; c < wallN; c++) {
+            if (hCopy[r][c] || vCopy[r][c]) continue;
+            if (orientation === 'h') {
+              if ((c > 0 && hCopy[r][c - 1]) || (c < wallN - 1 && hCopy[r][c + 1])) continue;
+              hCopy[r][c] = true;
+            } else {
+              if ((r > 0 && vCopy[r - 1][c]) || (r < wallN - 1 && vCopy[r + 1][c])) continue;
+              vCopy[r][c] = true;
             }
-            if (p.id === bot.id) newMyDist = d;
-            else if (d < newMinOppDist) newMinOppDist = d;
-          }
 
-          if (orientation === 'h') hCopy[r][c] = false;
-          else vCopy[r][c] = false;
+            let allReachable = true;
+            let newMyDist = 99;
+            let newMinOppDist = 99;
+            for (const p of state.players) {
+              const d = shortestPathToGoal(n, hCopy, vCopy, p.pos, state.goalMode, p.side);
+              if (d === null) {
+                allReachable = false;
+                break;
+              }
+              if (p.id === bot.id) newMyDist = d;
+              else if (d < newMinOppDist) newMinOppDist = d;
+            }
 
-          if (!allReachable) continue;
+            if (orientation === 'h') hCopy[r][c] = false;
+            else vCopy[r][c] = false;
 
-          const newDiff = newMinOppDist - newMyDist;
-          const gain = newDiff - curDiff;
-
-          if (newMinOppDist > curLeadOppDist && gain > bestWallGain) {
-            const prox =
-              Math.abs(r - leadOpp.pos.row) + Math.abs(c - leadOpp.pos.col) <= 2 ? 0.15 : 0;
-            const adjustedGain = gain + prox + Math.random() * 0.05;
-            if (adjustedGain > bestWallGain) {
-              bestWallGain = adjustedGain;
+            if (!allReachable) continue;
+            const gain = newMinOppDist - newMyDist - curDiff;
+            if (newMinOppDist > curLeadOppDist && gain >= 3 && gain > bestGain) {
+              bestGain = gain;
               bestWall = { orientation, row: r, col: c };
             }
           }
         }
       }
+
+      if (bestWall) {
+        return { type: 'placeWall', payload: bestWall };
+      }
     }
 
-    const threshold = curLeadOppDist <= 2 ? 1 : 2;
-    if (bestWall && bestWallGain >= threshold) {
-      return {
-        type: 'placeWall',
-        payload: bestWall,
-      };
+    const scoredMoves = legalMoves.map((m) => {
+      const d = shortestPathToGoal(n, state.hWalls, state.vWalls, m, state.goalMode, bot.side) ?? 99;
+      const centerBias = (Math.abs(m.col - mid) + Math.abs(m.row - mid)) * 0.03;
+      return { move: m, score: -(d + centerBias) };
+    });
+    const picked =
+      pickScoredMove(scoredMoves, 'normal', {
+        normalNoise: 1.4,
+        normalTopK: Math.min(3, scoredMoves.length),
+      }) ?? legalMoves[0];
+    return { type: 'move', payload: { row: picked.row, col: picked.col } };
+  }
+
+  // 3. strong: レース評価 + 全合法壁スキャン（壁温存の重み付けあり）
+  if (difficulty === 'strong') {
+    let bestMove = legalMoves[0];
+    let bestMoveScore = Infinity;
+    for (const m of legalMoves) {
+      const d = shortestPathToGoal(n, state.hWalls, state.vWalls, m, state.goalMode, bot.side) ?? 99;
+      const centerBias = (Math.abs(m.col - mid) + Math.abs(m.row - mid)) * 0.03;
+      const score = d + centerBias + Math.random() * 0.02;
+      if (score < bestMoveScore) {
+        bestMoveScore = score;
+        bestMove = m;
+      }
+    }
+
+    if (bot.wallsLeft > 0 && leadOpp && (curLeadOppDist <= curMyDist || curLeadOppDist <= 3)) {
+      const hCopy = cloneGrid(state.hWalls);
+      const vCopy = cloneGrid(state.vWalls);
+      const wallN = n - 1;
+      // 残り壁が少ないほど温存重みを上げる（相手がゴール目前の緊急時は温存しない）
+      const conservationCost =
+        curLeadOppDist <= 2 ? 0 : bot.wallsLeft <= 2 ? 0.85 : bot.wallsLeft <= 4 ? 0.45 : 0.15;
+
+      let bestWall: { orientation: 'h' | 'v'; row: number; col: number } | null = null;
+      let bestWallGain = 0;
+
+      for (const orientation of ['h', 'v'] as const) {
+        for (let r = 0; r < wallN; r++) {
+          for (let c = 0; c < wallN; c++) {
+            if (hCopy[r][c] || vCopy[r][c]) continue;
+            if (orientation === 'h') {
+              if ((c > 0 && hCopy[r][c - 1]) || (c < wallN - 1 && hCopy[r][c + 1])) continue;
+              hCopy[r][c] = true;
+            } else {
+              if ((r > 0 && vCopy[r - 1][c]) || (r < wallN - 1 && vCopy[r + 1][c])) continue;
+              vCopy[r][c] = true;
+            }
+
+            let allReachable = true;
+            let newMyDist = 99;
+            let newMinOppDist = 99;
+            for (const p of state.players) {
+              const d = shortestPathToGoal(n, hCopy, vCopy, p.pos, state.goalMode, p.side);
+              if (d === null) {
+                allReachable = false;
+                break;
+              }
+              if (p.id === bot.id) newMyDist = d;
+              else if (d < newMinOppDist) newMinOppDist = d;
+            }
+
+            if (orientation === 'h') hCopy[r][c] = false;
+            else vCopy[r][c] = false;
+
+            if (!allReachable) continue;
+
+            const newDiff = newMinOppDist - newMyDist;
+            const gain = newDiff - curDiff - conservationCost;
+
+            if (newMinOppDist > curLeadOppDist && gain > bestWallGain) {
+              const prox =
+                Math.abs(r - leadOpp.pos.row) + Math.abs(c - leadOpp.pos.col) <= 2 ? 0.15 : 0;
+              const adjustedGain = gain + prox + Math.random() * 0.04;
+              if (adjustedGain > bestWallGain) {
+                bestWallGain = adjustedGain;
+                bestWall = { orientation, row: r, col: c };
+              }
+            }
+          }
+        }
+      }
+
+      const threshold = curLeadOppDist <= 2 ? 1 : 2;
+      if (bestWall && bestWallGain >= threshold) {
+        return {
+          type: 'placeWall',
+          payload: bestWall,
+        };
+      }
+    }
+
+    return { type: 'move', payload: { row: bestMove.row, col: bestMove.col } };
+  }
+
+  // 4. strongest: トップ相手の最短経路セル抽出 + 駒移動＆上位10壁候補の 2-ply アルファベータ (~95ms予算)
+  const hCopy = cloneGrid(state.hWalls);
+  const vCopy = cloneGrid(state.vWalls);
+  const simPlayers: CorridorPlayerState[] = state.players.map((p) => ({
+    ...p,
+    pos: { ...p.pos },
+  }));
+
+  const rootCandidates: { action: CorridorBotActionCandidate; preScore: number }[] = [];
+
+  for (const m of legalMoves) {
+    const prev = simPlayers[botIdx].pos;
+    simPlayers[botIdx].pos = { row: m.row, col: m.col };
+    const preScore = evaluateCorridorStrongest(n, hCopy, vCopy, simPlayers, state.goalMode, botIdx);
+    simPlayers[botIdx].pos = prev;
+    rootCandidates.push({
+      action: { type: 'move', payload: { row: m.row, col: m.col } },
+      preScore,
+    });
+  }
+
+  if (bot.wallsLeft > 0 && leadOpp) {
+    const topWalls = getTopWallCandidates(
+      n,
+      hCopy,
+      vCopy,
+      simPlayers,
+      state.goalMode,
+      botIdx,
+      leadOppIdx,
+      10
+    );
+    for (const w of topWalls) {
+      if (w.orientation === 'h') hCopy[w.row][w.col] = true;
+      else vCopy[w.row][w.col] = true;
+      simPlayers[botIdx].wallsLeft -= 1;
+
+      const preScore = evaluateCorridorStrongest(n, hCopy, vCopy, simPlayers, state.goalMode, botIdx);
+
+      simPlayers[botIdx].wallsLeft += 1;
+      if (w.orientation === 'h') hCopy[w.row][w.col] = false;
+      else vCopy[w.row][w.col] = false;
+
+      rootCandidates.push({
+        action: { type: 'placeWall', payload: { orientation: w.orientation, row: w.row, col: w.col } },
+        preScore,
+      });
     }
   }
 
-  return { type: 'move', payload: { row: bestMove.row, col: bestMove.col } };
+  rootCandidates.sort((a, b) => b.preScore - a.preScore);
+
+  const deadline = performance.now() + 95;
+  let bestAction: CorridorBotActionCandidate = rootCandidates[0].action;
+  let bestVal = -Infinity;
+  let alpha = -Infinity;
+
+  for (let i = 0; i < rootCandidates.length; i++) {
+    if (i > 0 && performance.now() >= deadline) break;
+
+    const cand = rootCandidates[i].action;
+    const prevPos = simPlayers[botIdx].pos;
+
+    // 1手目適用（Bot）
+    if (cand.type === 'move') {
+      simPlayers[botIdx].pos = { row: cand.payload.row, col: cand.payload.col };
+    } else {
+      if (cand.payload.orientation === 'h') hCopy[cand.payload.row][cand.payload.col] = true;
+      else vCopy[cand.payload.row][cand.payload.col] = true;
+      simPlayers[botIdx].wallsLeft -= 1;
+    }
+
+    // 2手目（最も脅威な相手の最善応手を最小化）
+    const opp = simPlayers[leadOppIdx];
+    const oppOtherPositions = simPlayers
+      .filter((_, idx) => idx !== leadOppIdx)
+      .map((p) => p.pos);
+    const oppPawnMoves = getValidPawnMoves(n, hCopy, vCopy, opp.pos, oppOtherPositions);
+
+    let replyMin = Infinity;
+
+    // 相手の駒移動を優先チェック（即ゴール検出含む）
+    for (const om of oppPawnMoves) {
+      if (isCorridorGoalCell(n, state.goalMode, opp.side, om)) {
+        replyMin = -10000;
+        break;
+      }
+      const prevOppPos = opp.pos;
+      opp.pos = { row: om.row, col: om.col };
+      const val = evaluateCorridorStrongest(n, hCopy, vCopy, simPlayers, state.goalMode, botIdx);
+      opp.pos = prevOppPos;
+
+      if (val < replyMin) replyMin = val;
+      if (replyMin <= alpha) break;
+    }
+
+    // 相手の壁配置応手（上位8候補）
+    if (replyMin > alpha && opp.wallsLeft > 0 && performance.now() < deadline) {
+      const oppWalls = getTopWallCandidates(
+        n,
+        hCopy,
+        vCopy,
+        simPlayers,
+        state.goalMode,
+        leadOppIdx,
+        botIdx,
+        8
+      );
+      for (const ow of oppWalls) {
+        if (performance.now() >= deadline) break;
+        if (ow.orientation === 'h') hCopy[ow.row][ow.col] = true;
+        else vCopy[ow.row][ow.col] = true;
+        opp.wallsLeft -= 1;
+
+        const val = evaluateCorridorStrongest(n, hCopy, vCopy, simPlayers, state.goalMode, botIdx);
+
+        opp.wallsLeft += 1;
+        if (ow.orientation === 'h') hCopy[ow.row][ow.col] = false;
+        else vCopy[ow.row][ow.col] = false;
+
+        if (val < replyMin) replyMin = val;
+        if (replyMin <= alpha) break;
+      }
+    }
+
+    // 1手目巻き戻し
+    if (cand.type === 'move') {
+      simPlayers[botIdx].pos = prevPos;
+    } else {
+      simPlayers[botIdx].wallsLeft += 1;
+      if (cand.payload.orientation === 'h') hCopy[cand.payload.row][cand.payload.col] = false;
+      else vCopy[cand.payload.row][cand.payload.col] = false;
+    }
+
+    if (replyMin === Infinity) {
+      replyMin = rootCandidates[i].preScore;
+    }
+
+    if (replyMin > bestVal) {
+      bestVal = replyMin;
+      bestAction = cand;
+    }
+    if (replyMin > alpha) {
+      alpha = replyMin;
+    }
+  }
+
+  return bestAction;
 }

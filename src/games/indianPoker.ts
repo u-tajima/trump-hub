@@ -1,6 +1,6 @@
 import type { Card, Suit } from '../types/card';
 import { formatCardShort } from '../types/card';
-import type { IndianPokerRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, IndianPokerRules, PlayerInfo } from '../types/game';
 import { createDeck, shuffle } from '../utils/deck';
 
 export type IndianPokerSubPhase = 'betting' | 'showdown';
@@ -18,6 +18,15 @@ export interface IndianPokerPlayerState {
   actedThisRound: boolean;
 }
 
+export interface IndianPokerRoundAction {
+  playerId: string;
+  type: 'fold' | 'check' | 'call' | 'raise';
+  amount: number;
+  toCall: number;
+  potBefore: number;
+  activeIds: string[];
+}
+
 export interface IndianPokerInternalState {
   rules: IndianPokerRules;
   players: IndianPokerPlayerState[];
@@ -28,6 +37,7 @@ export interface IndianPokerInternalState {
   turnIndex: number;
   subPhase: IndianPokerSubPhase;
   roundWinnerId: string | null;
+  roundActions?: IndianPokerRoundAction[];
   phase: 'playing' | 'finished';
   lastLog: string;
 }
@@ -212,6 +222,7 @@ function startNewRound(
     turnIndex,
     subPhase: 'betting',
     roundWinnerId: null,
+    roundActions: [],
     phase: 'playing',
     lastLog: `ラウンド ${roundLabel} 開始（アンティ ${rules.ante}）— 相手のカードを見て駆け引き！`,
   };
@@ -298,20 +309,41 @@ export function applyIndianPokerAction(
   const players = state.players.map((p) => ({ ...p }));
   const me = players[state.turnIndex];
   const toCall = Math.max(0, state.highestBet - me.currentBet);
+  const potBefore = state.pot;
+  const activeIdsBefore = state.players
+    .filter((p) => !p.folded && !p.eliminated)
+    .map((p) => p.id);
   let pot = state.pot;
   let highestBet = state.highestBet;
   let log = '';
+  let recordedAction: IndianPokerRoundAction | null = null;
 
   if (action.type === 'fold') {
     me.folded = true;
     me.actedThisRound = true;
     log = `${me.name} がフォールドしました`;
+    recordedAction = {
+      playerId: me.id,
+      type: 'fold',
+      amount: 0,
+      toCall,
+      potBefore,
+      activeIds: activeIdsBefore,
+    };
   } else if (action.type === 'check') {
     if (toCall > 0) {
       return { state, error: 'コールまたはフォールド・レイズを選んでください' };
     }
     me.actedThisRound = true;
     log = `${me.name} がチェックしました`;
+    recordedAction = {
+      playerId: me.id,
+      type: 'check',
+      amount: 0,
+      toCall: 0,
+      potBefore,
+      activeIds: activeIdsBefore,
+    };
   } else if (action.type === 'call') {
     const paid = Math.min(me.chips, toCall);
     me.chips -= paid;
@@ -320,6 +352,14 @@ export function applyIndianPokerAction(
     me.actedThisRound = true;
     pot += paid;
     log = toCall === 0 ? `${me.name} がチェックしました` : `${me.name} がコール (${paid})`;
+    recordedAction = {
+      playerId: me.id,
+      type: toCall === 0 ? 'check' : 'call',
+      amount: paid,
+      toCall,
+      potBefore,
+      activeIds: activeIdsBefore,
+    };
   } else if (action.type === 'raise') {
     const hasOpponentWithChips = players.some(
       (p, idx) => idx !== state.turnIndex && !p.folded && !p.eliminated && p.chips > 0
@@ -355,6 +395,14 @@ export function applyIndianPokerAction(
         : toCall === 0
         ? `${me.name} がベット (${actualAdd})`
         : `${me.name} がレイズ (+${actualAdd})`;
+    recordedAction = {
+      playerId: me.id,
+      type: 'raise',
+      amount: actualAdd > 0 ? actualAdd : totalPay,
+      toCall,
+      potBefore,
+      activeIds: activeIdsBefore,
+    };
   } else {
     return { state, error: '不明なアクションです' };
   }
@@ -365,6 +413,9 @@ export function applyIndianPokerAction(
       players,
       pot,
       highestBet,
+      roundActions: recordedAction
+        ? [...(state.roundActions ?? []), recordedAction]
+        : state.roundActions,
       lastLog: log,
     }),
   };
@@ -403,8 +454,99 @@ export function sanitizeIndianPokerState(
   };
 }
 
+function computeExactUnseenCardsForBot(state: IndianPokerInternalState, botIdx: number): Card[] {
+  const publicCardIds = new Set<string>();
+  state.players.forEach((p, idx) => {
+    // 自分以外の全員のカード（フォールド済み含む）は額に表向き公開されているため正確に除外できる
+    if (idx !== botIdx && p.card) {
+      publicCardIds.add(p.card.id);
+    }
+  });
+  return createDeck(0).filter((c) => !publicCardIds.has(c.id));
+}
+
+function computeBayesianWinProb(
+  state: IndianPokerInternalState,
+  botIdx: number,
+  unseenCards: Card[],
+  maxActiveOppScore: number
+): { exactWinProb: number; posteriorWinProb: number } {
+  if (unseenCards.length === 0) {
+    return { exactWinProb: 0.5, posteriorWinProb: 0.5 };
+  }
+
+  const botId = state.players[botIdx].id;
+  let exactWins = 0;
+  for (const c of unseenCards) {
+    if (indianPokerCardScore(c) > maxActiveOppScore) exactWins++;
+  }
+  const exactWinProb = exactWins / unseenCards.length;
+
+  const actions = (state.roundActions ?? []).filter((a) => a.playerId !== botId);
+  if (actions.length === 0) {
+    return { exactWinProb, posteriorWinProb: exactWinProb };
+  }
+
+  // 各候補カード c を自分が持っていると仮定し、相手の公開アクションの尤度を乗算して事後分布を更新
+  const weights = new Float64Array(unseenCards.length);
+  weights.fill(1);
+
+  const playerMap = new Map(state.players.map((p) => [p.id, p]));
+
+  for (const act of actions) {
+    // actor がこの時点で見ていた「自分(actor)とBot以外」のアクティブ相手最強スコア
+    let otherMaxVisible = 0;
+    for (const pid of act.activeIds) {
+      if (pid === act.playerId || pid === botId) continue;
+      const pl = playerMap.get(pid);
+      if (pl?.card) {
+        const sc = indianPokerCardScore(pl.card);
+        if (sc > otherMaxVisible) otherMaxVisible = sc;
+      }
+    }
+
+    const betRatio = act.amount / Math.max(1, act.potBefore);
+
+    for (let i = 0; i < unseenCards.length; i++) {
+      const botCandScore = indianPokerCardScore(unseenCards[i]);
+      const maxVisibleToActor = Math.max(botCandScore, otherMaxVisible);
+      // actor が見ている最強カードに対する actor の推定勝率 (2♣=21 .. A♠=144)
+      const actorEstWin = Math.max(0.02, Math.min(0.98, (144 - maxVisibleToActor) / 123));
+
+      let likelihood = 1.0;
+      if (act.type === 'raise') {
+        const power = betRatio >= 0.5 ? 1.85 : 1.35;
+        likelihood = 0.14 + 1.55 * Math.pow(actorEstWin, power);
+      } else if (act.type === 'call') {
+        likelihood = 0.28 + 1.05 * actorEstWin;
+      } else if (act.type === 'fold') {
+        likelihood = 0.18 + 1.45 * (1 - actorEstWin);
+      } else {
+        // check
+        likelihood = 0.52 + 0.68 * (1 - actorEstWin);
+      }
+      weights[i] *= likelihood;
+    }
+  }
+
+  let totalWeight = 0;
+  let winWeight = 0;
+  for (let i = 0; i < unseenCards.length; i++) {
+    totalWeight += weights[i];
+    if (indianPokerCardScore(unseenCards[i]) > maxActiveOppScore) {
+      winWeight += weights[i];
+    }
+  }
+
+  const rawPost = totalWeight > 0 ? winWeight / totalWeight : exactWinProb;
+  // ブラフ対策として事前組み合わせ確率を少量ブレンドし過信を防ぐ
+  const posteriorWinProb = 0.82 * rawPost + 0.18 * exactWinProb;
+  return { exactWinProb, posteriorWinProb };
+}
+
 export function computeIndianPokerBotAction(
-  state: IndianPokerInternalState
+  state: IndianPokerInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing' || state.subPhase !== 'betting') return null;
   const bot = state.players[state.turnIndex];
@@ -413,7 +555,7 @@ export function computeIndianPokerBotAction(
   const ante = Math.max(1, state.rules.ante);
   const toCall = Math.max(0, state.highestBet - bot.currentBet);
 
-  // Botも自分のカードは見ず、他プレイヤーの公開カードだけから勝率を推定する
+  // Botも自分のカードは一切見ず、他プレイヤーの公開カードだけから判断する
   const activeOpponents = state.players.filter(
     (p, idx) => idx !== state.turnIndex && !p.folded && !p.eliminated && p.card !== null
   );
@@ -423,16 +565,16 @@ export function computeIndianPokerBotAction(
   }
 
   let maxOppScore = 0;
+  let maxOppChips = 0;
   for (const opp of activeOpponents) {
     if (opp.card) {
       const sc = indianPokerCardScore(opp.card);
       if (sc > maxOppScore) maxOppScore = sc;
     }
+    if (opp.chips > maxOppChips) maxOppChips = opp.chips;
   }
 
-  // 相手最強カードのランク値 (2..14) からおおよその勝率を見積もる
   const maxOppRank = Math.floor(maxOppScore / 10); // 2..14
-  const estimatedWinProb = Math.max(0.05, Math.min(0.95, (14 - maxOppRank) / 13));
   const maxRaise = Math.max(0, bot.chips - toCall);
   const canRaise =
     maxRaise >= ante &&
@@ -440,39 +582,170 @@ export function computeIndianPokerBotAction(
       (p, idx) => idx !== state.turnIndex && !p.folded && !p.eliminated && p.chips > 0
     );
 
-  if (toCall === 0) {
-    // 相手全員が弱いカード（7以下）なら強気にベット
-    if (estimatedWinProb >= 0.55 && canRaise && Math.random() < 0.72) {
-      const mult = estimatedWinProb >= 0.75 ? 2 : 1;
-      return { type: 'raise', payload: { amount: Math.min(maxRaise, ante * mult) } };
+  // normal: ざっくりランク推定＋ランダム誤差、ブラフ控えめ、緩めのコール
+  if (difficulty === 'normal') {
+    const roughBase = (14 - maxOppRank) / 13;
+    const noisyProb = Math.max(0.04, Math.min(0.96, roughBase + (Math.random() - 0.5) * 0.28));
+
+    if (toCall === 0) {
+      if (noisyProb >= 0.58 && canRaise && Math.random() < 0.6) {
+        return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+      }
+      if (noisyProb < 0.22 && canRaise && Math.random() < 0.06) {
+        return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+      }
+      return { type: 'check' };
     }
-    // 時々ブラフベット
-    if (estimatedWinProb < 0.25 && canRaise && Math.random() < 0.14) {
+
+    const potOdds = toCall / Math.max(1, state.pot + toCall);
+    if (noisyProb >= 0.78 && canRaise && state.highestBet < ante * 3 && Math.random() < 0.35) {
       return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+    }
+    if (noisyProb + 0.16 >= potOdds) {
+      return { type: 'call' };
+    }
+    if (toCall <= ante && Math.random() < 0.42) {
+      return { type: 'call' };
+    }
+    return { type: 'fold' };
+  }
+
+  // strong / strongest 共通：フォールド済みを含む全公開札を除外した厳密な52枚組み合わせ確率
+  const unseenCards = computeExactUnseenCardsForBot(state, state.turnIndex);
+
+  if (difficulty === 'strong') {
+    let wins = 0;
+    for (const c of unseenCards) {
+      if (indianPokerCardScore(c) > maxOppScore) wins++;
+    }
+    const exactWinProb = unseenCards.length > 0 ? wins / unseenCards.length : 0.5;
+
+    if (toCall === 0) {
+      if (exactWinProb >= 0.56 && canRaise && Math.random() < 0.8) {
+        const mult = exactWinProb >= 0.78 ? 2 : 1;
+        return { type: 'raise', payload: { amount: Math.min(maxRaise, ante * mult) } };
+      }
+      if (exactWinProb < 0.25 && canRaise && Math.random() < 0.12) {
+        return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+      }
+      return { type: 'check' };
+    }
+
+    const potOdds = toCall / Math.max(1, state.pot + toCall);
+    if (
+      exactWinProb >= 0.74 &&
+      canRaise &&
+      state.highestBet < ante * 4 &&
+      Math.random() < 0.55
+    ) {
+      return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+    }
+    if (exactWinProb >= potOdds + 0.02) {
+      return { type: 'call' };
+    }
+    return { type: 'fold' };
+  }
+
+  // strongest: 厳密組み合わせ勝率＋相手アクションからのベイズ事後推論＋混合戦略ブラフ＋スタック考慮サイジング
+  const { posteriorWinProb } = computeBayesianWinProb(
+    state,
+    state.turnIndex,
+    unseenCards,
+    maxOppScore
+  );
+  const effStack = Math.min(maxRaise, Math.max(ante, maxOppChips));
+  const isHeadsUp = activeOpponents.length === 1;
+  const oppChecked = (state.roundActions ?? []).some(
+    (a) => a.playerId !== bot.id && a.type === 'check'
+  );
+
+  const sizeBet = (potFraction: number, minMult: number, maxMult: number): number => {
+    const raw = Math.round(state.pot * potFraction);
+    const clamped = Math.max(ante * minMult, Math.min(ante * maxMult, raw));
+    return Math.max(1, Math.min(maxRaise, Math.min(effStack, clamped)));
+  };
+
+  if (toCall === 0) {
+    if (canRaise) {
+      // 超強エクイティ：ポット比例の強気バリューベット
+      if (posteriorWinProb >= 0.78) {
+        const amt = sizeBet(0.75, 2, 3);
+        return { type: 'raise', payload: { amount: amt } };
+      }
+      // 堅実バリューベット
+      if (posteriorWinProb >= 0.58) {
+        const amt = sizeBet(0.5, 1, 2);
+        return { type: 'raise', payload: { amount: amt } };
+      }
+      // 薄いバリュー（混合戦略でチェックレンジも保護）
+      if (posteriorWinProb >= 0.51 && Math.random() < 0.55) {
+        return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+      }
+      // 中〜高札（9..Q）を持つ相手に対する混合戦略ブラフ（相手は自分の札が見えないためプレッシャーが効く）
+      if (
+        maxOppRank >= 9 &&
+        maxOppRank <= 12 &&
+        posteriorWinProb < 0.44 &&
+        bot.chips >= ante * 4
+      ) {
+        const bluffFreq = isHeadsUp ? 0.26 : 0.12;
+        if (Math.random() < bluffFreq) {
+          const amt = sizeBet(0.6, 1, 2);
+          return { type: 'raise', payload: { amount: amt } };
+        }
+      }
+      // 相手がチェックで弱気を見せた時のみ稀にK/Aへポラライズドブラフ
+      if (
+        isHeadsUp &&
+        oppChecked &&
+        maxOppRank >= 13 &&
+        bot.chips >= ante * 5 &&
+        Math.random() < 0.1
+      ) {
+        const amt = sizeBet(0.65, 1, 2);
+        return { type: 'raise', payload: { amount: amt } };
+      }
     }
     return { type: 'check' };
   }
 
-  // ベットに直面している場合
+  // ベット・レイズに直面
   const potOdds = toCall / Math.max(1, state.pot + toCall);
+  // スタック状況に応じたリスク調整（大勝負時はややタイト、ショートスタック時はややワイド）
+  const riskAdj =
+    bot.chips <= ante * 2
+      ? -0.04
+      : toCall >= bot.chips * 0.6
+      ? 0.03
+      : 0.01;
 
-  // 相手のカードが極端に弱い（2〜5）ならリレイズ
+  // バリューリレイズ
+  const valueReraiseThreshold = isHeadsUp ? 0.70 : 0.76;
   if (
-    estimatedWinProb >= 0.72 &&
+    posteriorWinProb >= valueReraiseThreshold &&
     canRaise &&
-    state.highestBet < ante * 4 &&
-    Math.random() < 0.45
+    state.highestBet < ante * 6
   ) {
-    return { type: 'raise', payload: { amount: Math.min(maxRaise, ante) } };
+    const amt = sizeBet(0.55, 1, 3);
+    return { type: 'raise', payload: { amount: amt } };
   }
 
-  // 相手がKやAを持っていてベット額が大きい場合はフォールド寄り
-  if (estimatedWinProb + 0.08 >= potOdds) {
-    return { type: 'call' };
+  // ヘッズアップ限定・低頻度ブラフリレイズ（中〜高札の相手を降ろす）
+  if (
+    isHeadsUp &&
+    canRaise &&
+    toCall <= ante * 2 &&
+    state.highestBet < ante * 3 &&
+    maxOppRank >= 9 &&
+    maxOppRank <= 12 &&
+    bot.chips >= ante * 6 &&
+    posteriorWinProb < 0.35 &&
+    Math.random() < 0.08
+  ) {
+    return { type: 'raise', payload: { amount: Math.min(maxRaise, ante * 2) } };
   }
 
-  // 安いベットなら時々コールで勝負
-  if (toCall <= ante && Math.random() < 0.28) {
+  if (posteriorWinProb >= potOdds + riskAdj) {
     return { type: 'call' };
   }
 

@@ -1,6 +1,7 @@
 import { type Card, type Suit, formatCardShort, formatRank } from '../types/card';
-import type { DaifugoRules, PlayerInfo } from '../types/game';
+import type { CpuDifficulty, DaifugoRules, PlayerInfo } from '../types/game';
 import { createDeck, daifugoStrength, dealCards, shuffle, sortCardsByRank } from '../utils/deck';
+import { pickScoredMove } from './botUtils';
 
 export type PlayKind = 'single' | 'group' | 'staircase';
 
@@ -43,6 +44,7 @@ export interface DaifugoInternalState {
   finishedOrder: string[];
   foulOrder: string[];
   winnerIdsLastGame: string[];
+  playedCardIds?: string[];
   phase: 'playing' | 'finished';
   lastLog: string;
 }
@@ -109,6 +111,7 @@ export function initDaifugo(
     finishedOrder: [],
     foulOrder: [],
     winnerIdsLastGame: previousFinishedOrder,
+    playedCardIds: [],
     phase: 'playing',
     lastLog: `${players[startIdx].name} のターンからスタート`,
   };
@@ -510,16 +513,22 @@ export function applyDaifugoAction(
         return { state, error: '1〜13の数字を選んでください' };
       }
       let removedTotal = 0;
+      const bombedIds: string[] = [];
       const players = state.players.map((p) => {
         if (p.finishRank !== null || p.foulFinish) return p;
+        const removed = p.hand.filter((c) => c.rank === targetRank);
+        bombedIds.push(...removed.map((c) => c.id));
         const nextHand = p.hand.filter((c) => c.rank !== targetRank);
         removedTotal += p.hand.length - nextHand.length;
         return { ...p, hand: nextHand };
       });
+      const prevPlayed = state.playedCardIds ?? [];
+      const nextPlayedSet = new Set([...prevPlayed, ...bombedIds]);
       let nextState: DaifugoInternalState = {
         ...state,
         players,
         pendingEffect: null,
+        playedCardIds: Array.from(nextPlayedSet),
         lastLog: `Qボンバー発動！ 「${formatRank(targetRank as Card['rank'])}」を計 ${removedTotal}枚 爆破しました`,
       };
       for (let i = 0; i < players.length; i++) {
@@ -663,6 +672,9 @@ export function applyDaifugoAction(
     }
 
     const playEntry: TablePlay = { ...parsed, playerId: currentPlayer.id };
+    const nextPlayedIds = Array.from(
+      new Set([...(state.playedCardIds ?? []), ...selectedCards.map((c) => c.id)])
+    );
     let nextState: DaifugoInternalState = {
       ...state,
       players,
@@ -674,6 +686,7 @@ export function applyDaifugoAction(
       lastPlayerId: currentPlayer.id,
       finishedOrder,
       foulOrder,
+      playedCardIds: nextPlayedIds,
       lastLog: logs.join(' '),
     };
 
@@ -763,15 +776,26 @@ function getCardTacticalValue(card: Card, state: DaifugoInternalState, rankCount
 
 function generateDaifugoCandidates(hand: Card[], state: DaifugoInternalState): Card[][] {
   const candidates: Card[][] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (cards: Card[]) => {
+    const key = cards
+      .map((c) => c.id)
+      .sort()
+      .join('|');
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidates.push(cards);
+  };
+
   const jokers = hand.filter((c) => c.suit === 'joker');
   const normals = hand.filter((c) => c.suit !== 'joker');
 
   // 1. 単騎出し
   for (const c of hand) {
-    candidates.push([c]);
+    pushCandidate([c]);
   }
 
-  // 2. 同数字ペア・3枚・4枚（ジョーカー補助含む）
+  // 2. 同数字ペア・3枚・4枚（スートしばり対応のため全スート組み合わせ＋ジョーカー補助を列挙）
   const byRank = new Map<number, Card[]>();
   for (const c of normals) {
     const list = byRank.get(c.rank) ?? [];
@@ -779,17 +803,49 @@ function generateDaifugoCandidates(hand: Card[], state: DaifugoInternalState): C
     byRank.set(c.rank, list);
   }
   for (const list of byRank.values()) {
-    if (list.length >= 2) candidates.push(list.slice(0, 2));
-    if (list.length >= 3) candidates.push(list.slice(0, 3));
-    if (list.length >= 4) candidates.push(list.slice(0, 4));
+    const n = list.length;
+    // 2枚組全通り
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        pushCandidate([list[i], list[j]]);
+      }
+    }
+    // 3枚組全通り
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        for (let k = j + 1; k < n; k++) {
+          pushCandidate([list[i], list[j], list[k]]);
+        }
+      }
+    }
+    // 4枚組
+    if (n >= 4) {
+      pushCandidate(list.slice(0, 4));
+    }
+    // ジョーカー1枚補助（スート一致ペア・トリプル・革命用4枚組）
     if (jokers.length >= 1) {
-      if (list.length >= 1) candidates.push([list[0], jokers[0]]);
-      if (list.length >= 2) candidates.push([list[0], list[1], jokers[0]]);
-      if (list.length >= 3) candidates.push([list[0], list[1], list[2], jokers[0]]);
+      for (let i = 0; i < n; i++) {
+        pushCandidate([list[i], jokers[0]]);
+        for (let j = i + 1; j < n; j++) {
+          pushCandidate([list[i], list[j], jokers[0]]);
+          for (let k = j + 1; k < n; k++) {
+            pushCandidate([list[i], list[j], list[k], jokers[0]]);
+          }
+        }
+      }
+    }
+    // ジョーカー2枚補助（トリプル・革命4枚組）
+    if (jokers.length >= 2) {
+      for (let i = 0; i < n; i++) {
+        pushCandidate([list[i], jokers[0], jokers[1]]);
+        for (let j = i + 1; j < n; j++) {
+          pushCandidate([list[i], list[j], jokers[0], jokers[1]]);
+        }
+      }
     }
   }
   if (jokers.length >= 2) {
-    candidates.push(jokers.slice(0, 2));
+    pushCandidate(jokers.slice(0, 2));
   }
 
   // 3. 階段（3〜5枚、ジョーカー1枚補完含む）
@@ -810,24 +866,28 @@ function generateDaifugoCandidates(hand: Card[], state: DaifugoInternalState): C
           if (curS === prevS + 1) {
             seq.push(sorted[j]);
             if (seq.length >= 3) {
-              candidates.push([...seq]);
+              pushCandidate([...seq]);
               if (jokers.length >= 1 && seq.length === 3) {
-                candidates.push([...seq, jokers[0]]);
+                pushCandidate([...seq, jokers[0]]);
               }
             }
+          } else if (curS === prevS + 2 && jokers.length >= 1) {
+            // 1枚飛びをジョーカーで補完した階段（3〜4枚）
+            const bridged = [...seq, sorted[j], jokers[0]];
+            if (bridged.length >= 3) {
+              pushCandidate(bridged);
+            }
+            // さらに直後の連続札があれば4枚階段として追加
+            if (
+              j + 1 < sorted.length &&
+              daifugoStrength(sorted[j + 1].rank) === curS + 1 &&
+              bridged.length === 3
+            ) {
+              pushCandidate([...seq, sorted[j], sorted[j + 1], jokers[0]]);
+            }
+            break;
           } else if (curS > prevS + 1) {
             break;
-          }
-        }
-        // ジョーカーで1枚飛びを埋める3枚・4枚階段
-        if (jokers.length >= 1 && i + 1 < sorted.length) {
-          const s0 = daifugoStrength(sorted[i].rank);
-          const s1 = daifugoStrength(sorted[i + 1].rank);
-          if (s1 === s0 + 2) {
-            candidates.push([sorted[i], sorted[i + 1], jokers[0]]);
-            if (i + 2 < sorted.length && daifugoStrength(sorted[i + 2].rank) === s1 + 1) {
-              candidates.push([sorted[i], sorted[i + 1], sorted[i + 2], jokers[0]]);
-            }
           }
         }
       }
@@ -835,6 +895,18 @@ function generateDaifugoCandidates(hand: Card[], state: DaifugoInternalState): C
   }
 
   return candidates;
+}
+
+function getUnseenCardsForBot(state: DaifugoInternalState, botHand: Card[]): Card[] {
+  const fullDeck = createDeck(state.rules.jokerCount);
+  const knownIds = new Set<string>(botHand.map((c) => c.id));
+  if (state.playedCardIds) {
+    for (const id of state.playedCardIds) knownIds.add(id);
+  }
+  for (const play of state.table) {
+    for (const c of play.cards) knownIds.add(c.id);
+  }
+  return fullDeck.filter((c) => !knownIds.has(c.id));
 }
 
 function willPlayClearTable(cards: Card[], parsed: Omit<TablePlay, 'playerId'>, state: DaifugoInternalState): boolean {
@@ -857,8 +929,292 @@ function willPlayClearTable(cards: Card[], parsed: Omit<TablePlay, 'playerId'>, 
   return false;
 }
 
-export function computeDaifugoBotAction(state: DaifugoInternalState): { type: string; payload?: unknown } {
-  // 特殊効果（7渡し・10捨て・Qボンバー）の最適選択
+interface UnseenThreatInfo {
+  unseenCards: Card[];
+  unseenJokers: number;
+  unseenSpade3: boolean;
+  maxOppHand: number;
+  byRank: Map<number, Card[]>;
+  byRankAndSuit: Map<number, Set<Suit>>;
+}
+
+function buildUnseenThreatInfo(state: DaifugoInternalState, botHand: Card[], maxOppHand: number): UnseenThreatInfo {
+  const unseenCards = getUnseenCardsForBot(state, botHand);
+  let unseenJokers = 0;
+  let unseenSpade3 = false;
+  const byRank = new Map<number, Card[]>();
+  const byRankAndSuit = new Map<number, Set<Suit>>();
+
+  for (const c of unseenCards) {
+    if (c.suit === 'joker') {
+      unseenJokers++;
+    } else {
+      if (c.suit === 'spade' && c.rank === 3) unseenSpade3 = true;
+      const str = daifugoStrength(c.rank);
+      const list = byRank.get(str) ?? [];
+      list.push(c);
+      byRank.set(str, list);
+      const sSet = byRankAndSuit.get(str) ?? new Set<Suit>();
+      sSet.add(c.suit);
+      byRankAndSuit.set(str, sSet);
+    }
+  }
+  return { unseenCards, unseenJokers, unseenSpade3, maxOppHand, byRank, byRankAndSuit };
+}
+
+function willPlayClearTableExact(
+  cards: Card[],
+  parsed: Omit<TablePlay, 'playerId'>,
+  state: DaifugoInternalState,
+  threats: UnseenThreatInfo
+): boolean {
+  if (willPlayClearTable(cards, parsed, state)) return true;
+
+  // 相手が誰もこの枚数を返せない（ただし砂嵐3枚返しが可能なら除外）
+  const sandstormPossible =
+    state.rules.sandstorm &&
+    threats.maxOppHand >= 3 &&
+    (threats.byRank.get(3)?.length ?? 0) >= 1 &&
+    (threats.byRank.get(3)?.length ?? 0) + threats.unseenJokers >= 3;
+
+  if (parsed.isJokerSingle) {
+    if (!state.rules.spade3Return || !threats.unseenSpade3) {
+      return !sandstormPossible;
+    }
+    return false;
+  }
+
+  if (parsed.effectiveRank === 99) {
+    return !sandstormPossible;
+  }
+
+  if (threats.maxOppHand < parsed.length && !sandstormPossible) {
+    return true;
+  }
+
+  // 場に出した後の革命・11バック・スートしばり・激しば状態を計算
+  const prevTop = state.table.length > 0 ? state.table[state.table.length - 1] : null;
+  const revBefore = isReversed(state);
+  const triggersRev =
+    (parsed.kind === 'group' && state.rules.revolution && cards.length >= 4) ||
+    (parsed.kind === 'staircase' && state.rules.kaidanRevolution && cards.length >= 4);
+  const nextRevFlag = triggersRev ? !state.revolution : state.revolution;
+  const next11Back = state.elevenBack || (state.rules.elevenBack && cards.some((c) => c.rank === 11));
+  const nextRev = nextRevFlag !== next11Back;
+
+  let nextSuitLock = state.suitLock;
+  if (
+    state.rules.suitLock &&
+    prevTop &&
+    !nextSuitLock &&
+    !parsed.isJokerSingle &&
+    !prevTop.isJokerSingle &&
+    parsed.suits.length > 0 &&
+    parsed.suits.length === prevTop.suits.length &&
+    parsed.suits.every((s, i) => s === prevTop.suits[i])
+  ) {
+    nextSuitLock = parsed.suits;
+  }
+
+  let nextNumberLock = state.numberLock;
+  if (
+    state.rules.numberLock &&
+    prevTop &&
+    !nextNumberLock &&
+    !parsed.isJokerSingle &&
+    !prevTop.isJokerSingle
+  ) {
+    const expectedStep = revBefore ? prevTop.effectiveRank - 1 : prevTop.effectiveRank + 1;
+    if (parsed.effectiveRank === expectedStep) {
+      nextNumberLock = true;
+    }
+  }
+
+  if (sandstormPossible) return false;
+
+  // ジョーカー単騎・ジョーカー複数で返される可能性
+  if (parsed.kind === 'single' && threats.unseenJokers > 0) return false;
+  if (parsed.kind === 'group' && parsed.length === 2 && threats.unseenJokers >= 2) return false;
+
+  // 通常の対抗札が未公開カードの中に存在するかチェック
+  const checkStrengthRange = (): number[] => {
+    if (nextNumberLock) {
+      const target = nextRev ? parsed.effectiveRank - 1 : parsed.effectiveRank + 1;
+      return target >= 3 && target <= 15 ? [target] : [];
+    }
+    const ranks: number[] = [];
+    if (nextRev) {
+      for (let s = 3; s < parsed.effectiveRank; s++) ranks.push(s);
+    } else {
+      for (let s = parsed.effectiveRank + 1; s <= 15; s++) ranks.push(s);
+    }
+    return ranks;
+  };
+
+  const beatingStrengths = checkStrengthRange();
+  if (parsed.kind === 'single') {
+    for (const s of beatingStrengths) {
+      const suitSet = threats.byRankAndSuit.get(s);
+      if (!suitSet || suitSet.size === 0) continue;
+      if (!nextSuitLock || nextSuitLock.length === 0) return false;
+      if (nextSuitLock.some((reqSuit) => suitSet.has(reqSuit))) return false;
+    }
+    return true;
+  }
+
+  if (parsed.kind === 'group') {
+    for (const s of beatingStrengths) {
+      const suitSet = threats.byRankAndSuit.get(s);
+      const count = suitSet?.size ?? 0;
+      if (count === 0) continue;
+      if (nextSuitLock && nextSuitLock.length > 0) {
+        let matched = 0;
+        for (const reqSuit of nextSuitLock) {
+          if (suitSet!.has(reqSuit)) matched++;
+        }
+        if (matched > 0 && matched + threats.unseenJokers >= parsed.length) return false;
+      } else {
+        if (count + threats.unseenJokers >= parsed.length) return false;
+      }
+    }
+    return true;
+  }
+
+  // staircase: 階段は返しにくいが、未公開カードで同じ長さのより強い同スート階段が組めるか確認
+  const allowedSuits: Suit[] =
+    nextSuitLock && nextSuitLock.length > 0
+      ? [nextSuitLock[0]]
+      : ['spade', 'heart', 'diamond', 'club'];
+  for (const s of beatingStrengths) {
+    if (s + parsed.length - 1 > 15) continue;
+    for (const suit of allowedSuits) {
+      let have = 0;
+      for (let k = 0; k < parsed.length; k++) {
+        if (threats.byRankAndSuit.get(s + k)?.has(suit)) have++;
+      }
+      if (have >= 1 && have + threats.unseenJokers >= parsed.length) return false;
+    }
+  }
+  return true;
+}
+
+function estimateMinTurnsToEmpty(hand: Card[], rules: DaifugoRules, rev: boolean): number {
+  if (hand.length === 0) return 0;
+  if (hand.length === 1) return 1;
+  // 手札全体が1手で出せるか
+  if (parsePlay(hand, rules)) return 1;
+
+  // 貪欲＋簡易分岐で手数見積もり（階段→4枚→3枚→2枚→単騎）
+  let remaining = [...hand];
+  let turns = 0;
+
+  if (rules.staircase && remaining.length >= 3) {
+    const bySuit = new Map<Suit, Card[]>();
+    for (const c of remaining) {
+      if (c.suit === 'joker') continue;
+      const list = bySuit.get(c.suit) ?? [];
+      list.push(c);
+      bySuit.set(c.suit, list);
+    }
+    const usedInStair = new Set<string>();
+    for (const list of bySuit.values()) {
+      const sorted = [...list].sort((a, b) => daifugoStrength(a.rank) - daifugoStrength(b.rank));
+      let run: Card[] = [];
+      for (const c of sorted) {
+        if (run.length === 0 || daifugoStrength(c.rank) === daifugoStrength(run[run.length - 1].rank) + 1) {
+          run.push(c);
+        } else {
+          if (run.length >= 3) {
+            turns++;
+            run.forEach((x) => usedInStair.add(x.id));
+          }
+          run = [c];
+        }
+      }
+      if (run.length >= 3) {
+        turns++;
+        run.forEach((x) => usedInStair.add(x.id));
+      }
+    }
+    if (usedInStair.size > 0) {
+      remaining = remaining.filter((c) => !usedInStair.has(c.id));
+    }
+  }
+
+  const byRank = new Map<number, Card[]>();
+  let jokerCount = 0;
+  for (const c of remaining) {
+    if (c.suit === 'joker') {
+      jokerCount++;
+    } else {
+      const list = byRank.get(c.rank) ?? [];
+      list.push(c);
+      byRank.set(c.rank, list);
+    }
+  }
+  const groupCount = byRank.size;
+  // ジョーカーは既存グループに吸収できるため手数増なし、ただし手札がジョーカーのみなら1手
+  turns += groupCount;
+  if (groupCount === 0 && jokerCount > 0) turns += 1;
+  // 強いリード札が多いほど実質の上がりやすさが高い（小数微調整は呼ばれた側で行う）
+  void rev;
+  return turns;
+}
+
+function canForceWinFromLead(
+  hand: Card[],
+  state: DaifugoInternalState,
+  threats: UnseenThreatInfo,
+  maxMoves: number
+): boolean {
+  if (hand.length === 0) return true;
+  if (maxMoves <= 0) return false;
+
+  const emptyTableState: DaifugoInternalState = {
+    ...state,
+    table: [],
+    elevenBack: false,
+    suitLock: null,
+    numberLock: false,
+  };
+
+  // 1手で合法に上がれるか
+  const fullParsed = parsePlay(hand, state.rules);
+  if (fullParsed && !isFoulFinishCards(hand, emptyTableState)) {
+    return true;
+  }
+  if (maxMoves === 1) return false;
+
+  // 場を確実に流せる1手を打ち、残りで maxMoves - 1 手以内に上がれるか
+  const candidates = generateDaifugoCandidates(hand, emptyTableState);
+  for (const cards of candidates) {
+    if (cards.length === hand.length) continue;
+    const parsed = parsePlay(cards, state.rules);
+    if (!parsed) continue;
+    if (!willPlayClearTableExact(cards, parsed, emptyTableState, threats)) continue;
+    const usedIds = new Set(cards.map((c) => c.id));
+    const rem = hand.filter((c) => !usedIds.has(c.id));
+    if (rem.length === 0) continue;
+
+    const triggersRev =
+      (parsed.kind === 'group' && state.rules.revolution && cards.length >= 4) ||
+      (parsed.kind === 'staircase' && state.rules.kaidanRevolution && cards.length >= 4);
+    const nextStateAfterClear: DaifugoInternalState = {
+      ...emptyTableState,
+      revolution: triggersRev ? !emptyTableState.revolution : emptyTableState.revolution,
+    };
+    if (canForceWinFromLead(rem, nextStateAfterClear, threats, maxMoves - 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function computeDaifugoBotAction(
+  state: DaifugoInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } {
+  // 特殊効果（7渡し・10捨て・Qボンバー）の選択
   if (state.pendingEffect) {
     const eff = state.pendingEffect;
     const actor = state.players.find((p) => p.id === eff.playerId)!;
@@ -869,17 +1225,66 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
 
     if (eff.type === 'sevenPass' || eff.type === 'tenDiscard') {
       const need = Math.min(eff.count, actor.hand.length);
-      // すべて渡せば・捨てれば即上がりの場合は全選択
       if (need >= actor.hand.length) {
         return {
           type: eff.type === 'sevenPass' ? 'resolveSevenPass' : 'resolveTenDiscard',
           payload: { cardIds: actor.hand.map((c) => c.id) },
         };
       }
-      // 戦術価値が低い（孤立した弱い）カードから優先して手放す
-      const sortedToDump = [...actor.hand].sort(
-        (a, b) => getCardTacticalValue(a, state, rankCounts) - getCardTacticalValue(b, state, rankCounts)
-      );
+
+      if (difficulty === 'strongest' && need <= 2 && actor.hand.length <= 12) {
+        // 残り手札の手数と反則回避を最適化する組み合わせを探索
+        const rev = isReversed(state);
+        const evalSubset = (dropIds: Set<string>): number => {
+          const rem = actor.hand.filter((c) => !dropIds.has(c.id));
+          let sc = -estimateMinTurnsToEmpty(rem, state.rules, rev) * 140;
+          if (state.rules.banFinishStrong && rem.length > 0 && rem.every((c) => isFoulFinishCards([c], state))) {
+            sc -= 5000;
+          }
+          for (const c of actor.hand) {
+            if (!dropIds.has(c.id)) continue;
+            const tv = getCardTacticalValue(c, state, rankCounts);
+            // 7渡しでは強力な切り札を絶対に相手へ渡さない
+            sc -= eff.type === 'sevenPass' ? tv * 1.4 : tv;
+          }
+          return sc;
+        };
+
+        let bestIds: string[] = [];
+        let bestSc = -Infinity;
+        if (need === 1) {
+          for (const c of actor.hand) {
+            const sc = evalSubset(new Set([c.id]));
+            if (sc > bestSc) {
+              bestSc = sc;
+              bestIds = [c.id];
+            }
+          }
+        } else {
+          for (let i = 0; i < actor.hand.length; i++) {
+            for (let j = i + 1; j < actor.hand.length; j++) {
+              const sc = evalSubset(new Set([actor.hand[i].id, actor.hand[j].id]));
+              if (sc > bestSc) {
+                bestSc = sc;
+                bestIds = [actor.hand[i].id, actor.hand[j].id];
+              }
+            }
+          }
+        }
+        if (bestIds.length === need) {
+          return {
+            type: eff.type === 'sevenPass' ? 'resolveSevenPass' : 'resolveTenDiscard',
+            payload: { cardIds: bestIds },
+          };
+        }
+      }
+
+      // normal はやや緩め、strong は戦術価値の低いカードから捨てる
+      const sortedToDump = [...actor.hand].sort((a, b) => {
+        const diff = getCardTacticalValue(a, state, rankCounts) - getCardTacticalValue(b, state, rankCounts);
+        if (difficulty === 'normal') return diff + (Math.random() - 0.5) * 40;
+        return diff;
+      });
       const ids = sortedToDump.slice(0, need).map((c) => c.id);
       return {
         type: eff.type === 'sevenPass' ? 'resolveSevenPass' : 'resolveTenDiscard',
@@ -887,15 +1292,48 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
       };
     }
 
-    // Qボンバー：自分の手札が1種類のみ（ジョーカーなし）ならそれを爆破して即勝利
+    // Qボンバー
     const myRanks = Array.from(rankCounts.keys());
     const hasJoker = actor.hand.some((c) => c.suit === 'joker');
     if (!hasJoker && myRanks.length === 1) {
       return { type: 'resolveQueenBomber', payload: { rank: myRanks[0] } };
     }
 
-    // 自分が持っておらず、かつ強力なランク（2, A, 8, K または革命時は 3, 4, 8, 5）を優先爆破
     const rev = isReversed(state);
+    if (difficulty === 'strongest') {
+      // 自分の手札を爆破して残り1手で合法上がりできるなら即選択
+      for (const r of myRanks) {
+        const rem = actor.hand.filter((c) => c.rank !== r);
+        const remParsed = parsePlay(rem, state.rules);
+        if (remParsed && !isFoulFinishCards(rem, { ...state, table: [] })) {
+          return { type: 'resolveQueenBomber', payload: { rank: r } };
+        }
+      }
+      // 未公開カードに多く残っていて自分は持っていない強ランクを優先爆破
+      const unseen = getUnseenCardsForBot(state, actor.hand);
+      const unseenRankCounts = new Map<number, number>();
+      for (const c of unseen) {
+        if (c.suit !== 'joker') {
+          unseenRankCounts.set(c.rank, (unseenRankCounts.get(c.rank) ?? 0) + 1);
+        }
+      }
+      let bestRank = rev ? 3 : 2;
+      let bestScore = -Infinity;
+      for (let r = 1; r <= 13; r++) {
+        const myCnt = rankCounts.get(r) ?? 0;
+        const oppCnt = unseenRankCounts.get(r) ?? 0;
+        const str = daifugoStrength(r as Card['rank']);
+        const power = rev ? 18 - str : str;
+        const isSpecial = (state.rules.eightCut && r === 8) ? 8 : 0;
+        const sc = oppCnt * (power + isSpecial) * 10 - myCnt * (power + 6) * 16;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestRank = r;
+        }
+      }
+      return { type: 'resolveQueenBomber', payload: { rank: bestRank } };
+    }
+
     const targetPriority = rev
       ? [3, 4, 8, 5, 6, 7, 11, 10, 9, 12, 13, 1, 2]
       : [2, 1, 8, 13, 12, 11, 10, 7, 9, 6, 5, 4, 3];
@@ -928,6 +1366,8 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
   );
   const minOppCards =
     activeOpponents.length > 0 ? Math.min(...activeOpponents.map((p) => p.hand.length)) : 99;
+  const maxOppCards =
+    activeOpponents.length > 0 ? Math.max(...activeOpponents.map((p) => p.hand.length)) : 0;
 
   const rankCounts = new Map<number, number>();
   for (const c of hand) {
@@ -937,8 +1377,49 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
   const rev = isReversed(state);
   const prevTop = state.table.length > 0 ? state.table[state.table.length - 1] : null;
 
-  let bestPlay = validPlays[0].cards;
-  let bestScore = -Infinity;
+  // normal: シンプルな貪欲法（最弱寄り＋軽いゆらぎ。2手詰め・革命最適化・戦略パスはスキップ）
+  if (difficulty === 'normal') {
+    const scoredNormal: { move: Card[]; score: number }[] = [];
+    for (const { cards, parsed } of validPlays) {
+      const isLast = cards.length === hand.length;
+      const usesJoker = cards.some((c) => c.suit === 'joker');
+      let score = 0;
+
+      if (isLast) {
+        score += isFoulFinishCards(cards, state) ? -200000 : 200000;
+      }
+
+      const effRank = parsed.isJokerSingle ? (rev ? 1 : 17) : parsed.effectiveRank;
+      const relativePower = rev ? 17 - effRank : effRank - 2; // 1..15
+      score -= relativePower * 15;
+      if (usesJoker && !isLast) score -= 140;
+      if (!prevTop) score += cards.length * 35;
+
+      scoredNormal.push({ move: cards, score });
+    }
+
+    scoredNormal.sort((a, b) => b.score - a.score);
+    if (prevTop && scoredNormal[0].score <= -100000) {
+      return { type: 'pass' };
+    }
+    if (scoredNormal[0].score >= 100000) {
+      return { type: 'play', payload: { cardIds: scoredNormal[0].move.map((c) => c.id) } };
+    }
+    const nonFoul = scoredNormal.filter((c) => c.score > -100000);
+    const chosen =
+      pickScoredMove(nonFoul.length > 0 ? nonFoul : scoredNormal, 'normal', {
+        normalNoise: 55,
+        normalTopK: 4,
+      }) ?? scoredNormal[0].move;
+    return { type: 'play', payload: { cardIds: chosen.map((c) => c.id) } };
+  }
+
+  // strong / strongest
+  const isStrongest = difficulty === 'strongest';
+  const threats = isStrongest ? buildUnseenThreatInfo(state, hand, maxOppCards) : null;
+  const baseMinTurns = isStrongest ? estimateMinTurnsToEmpty(hand, state.rules, rev) : 0;
+
+  const scoredPlays: { move: Card[]; score: number }[] = [];
 
   for (const { cards, parsed } of validPlays) {
     let score = 0;
@@ -946,6 +1427,11 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
     const usedIds = new Set(cards.map((c) => c.id));
     const remaining = hand.filter((c) => !usedIds.has(c.id));
     const usesJoker = cards.some((c) => c.suit === 'joker');
+
+    const clears =
+      isStrongest && threats
+        ? willPlayClearTableExact(cards, parsed, state, threats)
+        : willPlayClearTable(cards, parsed, state);
 
     // 1. 即上がり判定（反則上がり回避）
     if (isLast) {
@@ -960,41 +1446,73 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
         score -= 12000;
       }
 
-      // 2. 2手詰め（場を流せる手＋残りが1手で合法に上がれる形）は超高評価
-      const clears = willPlayClearTable(cards, parsed, state);
+      // 2. 2手詰め・3手詰め（strongest は精密な場流し判定＋最大3手必勝シーケンス探索）
       const remParsed = parsePlay(remaining, state.rules);
-      if (clears && remParsed && !isFoulFinishCards(remaining, state)) {
-        score += 75000;
-      } else if (remParsed && !isFoulFinishCards(remaining, state)) {
-        score += 4500;
+      const triggersRevHere =
+        (parsed.kind === 'group' && state.rules.revolution && cards.length >= 4) ||
+        (parsed.kind === 'staircase' && state.rules.kaidanRevolution && cards.length >= 4);
+      const nextStateAfterClear: DaifugoInternalState = {
+        ...state,
+        table: [],
+        elevenBack: false,
+        suitLock: null,
+        numberLock: false,
+        revolution: triggersRevHere ? !state.revolution : state.revolution,
+      };
+
+      if (clears && remParsed && !isFoulFinishCards(remaining, nextStateAfterClear)) {
+        score += 120000;
+      } else if (
+        isStrongest &&
+        threats &&
+        clears &&
+        remaining.length <= 7 &&
+        canForceWinFromLead(remaining, nextStateAfterClear, threats, 2)
+      ) {
+        score += 85000;
+      } else if (remParsed && !isFoulFinishCards(remaining, nextStateAfterClear)) {
+        score += isStrongest ? 6500 : 4500;
       }
     }
 
-    // 3. 基本温存スコア：なるべく弱いカードから消化し、切り札を温存する
+    // 3. 最強AIの最小手数パーティション評価
+    if (isStrongest && !isLast) {
+      const triggersRevHere =
+        (parsed.kind === 'group' && state.rules.revolution && cards.length >= 4) ||
+        (parsed.kind === 'staircase' && state.rules.kaidanRevolution && cards.length >= 4);
+      const nextRevAfter = triggersRevHere ? !rev : rev;
+      const nextMinTurns = estimateMinTurnsToEmpty(remaining, state.rules, nextRevAfter);
+      // 1手消費して残り手数が減るほど優秀（特にペアや階段で手数を圧縮、逆にペア崩しは手数が増えるため大減点）
+      const turnDelta = baseMinTurns - nextMinTurns;
+      score += turnDelta * 135;
+      // 確実な場流しで親を取り戻せる場合のテンポ価値
+      if (clears) {
+        score += prevTop ? 260 : 120;
+      }
+    }
+
+    // 4. 基本温存スコア：なるべく弱いカードから消化し、切り札を温存する
     const effRank = parsed.isJokerSingle ? (rev ? 1 : 17) : parsed.effectiveRank;
     const relativePower = rev ? 17 - effRank : effRank - 2; // 1 (最弱) .. 15 (最強)
 
     if (minOppCards <= 2) {
-      // 相手が上がり寸前の時は強い手や場流し・複数枚出しを惜しまない
       score += relativePower * 10;
-      if (willPlayClearTable(cards, parsed, state)) score += 350;
+      if (clears) score += isStrongest ? 480 : 350;
       if (!prevTop && cards.length >= 2) score += cards.length * 140;
     } else {
-      // 通常時は弱いカードから計画的に消化
       score -= relativePower * 18;
-      if (usesJoker && !isLast) score -= 240;
+      if (usesJoker && !isLast) score -= isStrongest ? 280 : 240;
     }
 
-    // 4. 親（空場）では複数枚出しや階段で手札を一気に減らす
+    // 5. 親（空場）では複数枚出しや階段で手札を一気に減らす
     if (!prevTop) {
       score += cards.length * 65;
       if (parsed.kind === 'staircase') score += 90;
     } else {
-      // 場のカードに対してギリギリ勝てる手を好む
       score += cards.length * 20;
     }
 
-    // 5. ペア・トリプル・4枚組を崩して単騎出しするペナルティ
+    // 6. ペア・トリプル・4枚組を崩して単騎出しするペナルティ
     if (cards.length === 1 && !usesJoker && !isLast) {
       const cnt = rankCounts.get(cards[0].rank) ?? 1;
       if (cnt >= 4 && state.rules.revolution) score -= 220;
@@ -1002,7 +1520,7 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
       else if (cnt === 2) score -= 55;
     }
 
-    // 6. 革命・11バックの損得判定
+    // 7. 革命・11バックの損得判定
     const triggersRev =
       (parsed.kind === 'group' && state.rules.revolution && cards.length >= 4) ||
       (parsed.kind === 'staircase' && state.rules.kaidanRevolution && cards.length >= 4);
@@ -1015,14 +1533,17 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
           remNormals.reduce((s, c) => s + daifugoStrength(c.rank), 0) / remNormals.length;
         const nextRev = triggersRev ? !state.revolution : state.revolution;
         const nextEffectiveRev = nextRev !== (triggers11Back || state.elevenBack);
-        // 逆転状態なら平均強度が低い（3〜7が多い）ほど有利
-        if (nextEffectiveRev && avgStr <= 8.5) score += 260;
-        else if (!nextEffectiveRev && avgStr >= 9.5) score += 260;
-        else if (minOppCards > 2) score -= 180;
+        if (nextEffectiveRev && avgStr <= 8.5) {
+          score += isStrongest ? 380 : 260;
+        } else if (!nextEffectiveRev && avgStr >= 9.5) {
+          score += isStrongest ? 380 : 260;
+        } else if (minOppCards > 2) {
+          score -= isStrongest ? 260 : 180;
+        }
       }
     }
 
-    // 7. スペ3返し・砂嵐・8切り・しばり・特殊効果の評価
+    // 8. スペ3返し・砂嵐・8切り・しばり・特殊効果の評価
     if (
       state.rules.spade3Return &&
       prevTop?.isJokerSingle &&
@@ -1030,17 +1551,16 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
       cards[0].suit === 'spade' &&
       cards[0].rank === 3
     ) {
-      score += 1200; // ジョーカーをスペ3で撃墜できる絶好機
+      score += 1200;
     }
     if (isSandstormPlay(cards, state.rules) && prevTop) {
       score += 650;
     }
     if (state.rules.eightCut && cards.some((c) => c.rank === 8)) {
       if (prevTop && (minOppCards <= 3 || relativePower >= 10 || remaining.length <= 3)) {
-        score += 180;
+        score += isStrongest ? 240 : 180;
       } else if (!prevTop && remaining.length > 2) {
-        // 空場でいきなり8単騎を切るのは勿体ない（他に手がある場合）
-        score -= 90;
+        score -= isStrongest ? 130 : 90;
       }
     }
     if (state.rules.tenDiscard && cards.some((c) => c.rank === 10)) score += 85;
@@ -1048,7 +1568,7 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
     if (state.rules.queenBomber && cards.some((c) => c.rank === 12)) score += 75;
     if (state.rules.fiveSkip && cards.some((c) => c.rank === 5)) score += 70;
 
-    // スートしばり・激しばを発動させた時、自分も追撃牌を持っていれば加点
+    // スートしばり発動時の追撃評価
     if (
       state.rules.suitLock &&
       prevTop &&
@@ -1059,25 +1579,62 @@ export function computeDaifugoBotAction(state: DaifugoInternalState): { type: st
       parsed.suits.length === prevTop.suits.length &&
       parsed.suits.every((s, i) => s === prevTop.suits[i])
     ) {
-      const hasFollowUp = remaining.some((c) => c.suit === 'joker' || parsed.suits.includes(c.suit));
-      score += hasFollowUp || minOppCards <= 2 ? 95 : -20;
+      const followUps = remaining.filter((c) => c.suit === 'joker' || parsed.suits.includes(c.suit));
+      if (isStrongest) {
+        const strongFollowUp = followUps.some(
+          (c) =>
+            c.suit === 'joker' ||
+            (rev
+              ? daifugoStrength(c.rank) < parsed.effectiveRank
+              : daifugoStrength(c.rank) > parsed.effectiveRank)
+        );
+        score += strongFollowUp ? 190 : followUps.length > 0 || minOppCards <= 2 ? 95 : -45;
+      } else {
+        score += followUps.length > 0 || minOppCards <= 2 ? 95 : -20;
+      }
     }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestPlay = cards;
+    // 激しば（数しばり）発動時の追撃評価（strongest）
+    if (
+      isStrongest &&
+      state.rules.numberLock &&
+      prevTop &&
+      !state.numberLock &&
+      !parsed.isJokerSingle &&
+      !prevTop.isJokerSingle
+    ) {
+      const expectedStep = rev ? prevTop.effectiveRank - 1 : prevTop.effectiveRank + 1;
+      if (parsed.effectiveRank === expectedStep) {
+        const nextStep = rev ? parsed.effectiveRank - 1 : parsed.effectiveRank + 1;
+        const hasNextStep = remaining.some((c) => c.suit !== 'joker' && daifugoStrength(c.rank) === nextStep);
+        score += hasNextStep || clears ? 160 : 40;
+      }
     }
+
+    scoredPlays.push({ move: cards, score });
   }
 
-  // 空場でない時、反則上がりしか手がない、または序盤で切り札（ジョーカーやペア崩し2）を無理に吐くだけなら戦略的パス
-  if (prevTop && bestScore < -210 && minOppCards >= 4 && hand.length >= 5) {
+  scoredPlays.sort((a, b) => b.score - a.score);
+  const bestScore = scoredPlays[0].score;
+
+  // 空場でない時、反則上がりしか手がない、または序盤で切り札を無理に吐くだけなら戦略的パス
+  const passThreshold = isStrongest ? -185 : -210;
+  if (prevTop && bestScore < passThreshold && minOppCards >= 4 && hand.length >= 5) {
     return { type: 'pass' };
   }
   if (prevTop && bestScore <= -100000) {
     return { type: 'pass' };
   }
 
-  return { type: 'play', payload: { cardIds: bestPlay.map((c) => c.id) } };
+  // 必勝手・即上がりは揺らさず確定選択
+  if (bestScore >= 50000 || isStrongest) {
+    const chosen = pickScoredMove(scoredPlays, 'strongest') ?? scoredPlays[0].move;
+    return { type: 'play', payload: { cardIds: chosen.map((c) => c.id) } };
+  }
+
+  const chosen =
+    pickScoredMove(scoredPlays, 'strong', { strongNoise: 20, strongTopK: 2 }) ?? scoredPlays[0].move;
+  return { type: 'play', payload: { cardIds: chosen.map((c) => c.id) } };
 }
 
 export function sanitizeDaifugoState(state: DaifugoInternalState, playerId: string): DaifugoClientState {

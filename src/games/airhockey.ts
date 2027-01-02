@@ -1,9 +1,10 @@
-import type { AirHockeyRules, PlayerInfo } from '../types/game';
+import type { AirHockeyRules, CpuDifficulty, PlayerInfo } from '../types/game';
 
 export interface AirHockeyPlayerState {
   id: string;
   name: string;
   isBot: boolean;
+  botDifficulty?: CpuDifficulty;
   side: 'bottom' | 'top';
 }
 
@@ -45,12 +46,14 @@ export function initAirHockey(
       id: playersInfo[0].id,
       name: playersInfo[0].name,
       isBot: playersInfo[0].isBot,
+      botDifficulty: playersInfo[0].botDifficulty,
       side: 'bottom',
     },
     {
       id: playersInfo[1].id,
       name: playersInfo[1].name,
       isBot: playersInfo[1].isBot,
+      botDifficulty: playersInfo[1].botDifficulty,
       side: 'top',
     },
   ];
@@ -168,7 +171,8 @@ export function sanitizeAirHockeyState(
  * エアホッケーのCPUはクライアント側Canvasの60fpsループで滑らかに制御するため null を返す
  */
 export function computeAirHockeyBotAction(
-  _state: AirHockeyInternalState
+  _state: AirHockeyInternalState,
+  _difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   return null;
 }

@@ -1,6 +1,7 @@
 import { type Card, formatCardShort } from '../types/card';
-import type { PlayerInfo, SevensRules } from '../types/game';
+import type { CpuDifficulty, PlayerInfo, SevensRules } from '../types/game';
 import { createDeck, dealCards, shuffle, sortCardsByRank } from '../utils/deck';
+import { pickScoredMove } from './botUtils';
 
 type NormalSuit = 'spade' | 'heart' | 'diamond' | 'club';
 const NORMAL_SUITS: NormalSuit[] = ['spade', 'heart', 'diamond', 'club'];
@@ -297,15 +298,55 @@ export function applySevensAction(
   return { state, error: '不明なアクションです' };
 }
 
+function computeSuitDistances(row: boolean[], tunnel: boolean): number[] {
+  const dist = Array(14).fill(99);
+  const queue: number[] = [];
+  for (let r = 1; r <= 13; r++) {
+    if (row[r]) {
+      dist[r] = 0;
+      queue.push(r);
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    const neighbors: number[] = [];
+    if (cur > 1) neighbors.push(cur - 1);
+    else if (tunnel) neighbors.push(13);
+    if (cur < 13) neighbors.push(cur + 1);
+    else if (tunnel) neighbors.push(1);
+
+    for (const nxt of neighbors) {
+      if (dist[nxt] > dist[cur] + 1) {
+        dist[nxt] = dist[cur] + 1;
+        queue.push(nxt);
+      }
+    }
+  }
+  return dist;
+}
+
 function evaluateSevensPlacement(
   suit: NormalSuit,
   rank: number,
   hand: Card[],
-  state: SevensInternalState
-): { score: number; myDownstream: number; oppDownstream: number } {
+  state: SevensInternalState,
+  difficulty: CpuDifficulty,
+  oppPressure: { lockMultiplier: number; minOppHand: number }
+): { score: number; myDownstream: number; oppDownstream: number; isJokerOverwrite: boolean } {
+  const isJokerOverwrite = Boolean(state.jokerSlots[`${suit}-${rank}`]);
   const row = state.board[suit];
-  const downstreamRanks: number[] = [];
 
+  // ジョーカー上書きカードは盤面を一切広げない完全な「安全パス札」
+  if (isJokerOverwrite) {
+    if (difficulty === 'strongest') {
+      // 通常は温存しておき、他に相手を利する悪手しかない時に使うと絶大な効果
+      return { score: -18, myDownstream: 0, oppDownstream: 0, isJokerOverwrite: true };
+    }
+    return { score: 8, myDownstream: 0, oppDownstream: 0, isJokerOverwrite: true };
+  }
+
+  const downstreamRanks: number[] = [];
   if (rank < 7) {
     for (let r = rank - 1; r >= 1; r--) {
       if (!row[r]) downstreamRanks.push(r);
@@ -353,27 +394,92 @@ function evaluateSevensPlacement(
   const iHaveNextImmediate =
     nextImmediateRank >= 1 && hand.some((c) => c.suit === suit && c.rank === nextImmediateRank);
 
+  // normal: 控えめなロック評価・基本的な自分の奥札救出のみ
+  if (difficulty === 'normal') {
+    let score = myDownstream * 30 + myExtremeWeight * 4;
+    if (iHaveNextImmediate) score += 16;
+    score -= oppDownstream * 10;
+    return { score, myDownstream, oppDownstream, isJokerOverwrite: false };
+  }
+
   let score = 0;
-  // 自分の奥のカード（AやK側）を救出できるラインを最優先で開拓する
   score += myDownstream * 42 + myExtremeWeight * 8;
-  // 直後の隣を自分が持っていれば、相手に手番を渡してもその列を相手に使われない
   if (iHaveNextImmediate) score += 35;
 
-  // 自分が奥に1枚も持っていないのに相手だけ持っているラインは徹底的に止める（ロック戦術）
+  if (difficulty === 'strongest') {
+    // トンネル最短経路評価：この1手を置いた前後で自分の残りカード・相手の未配置カードの最短距離がどれだけ縮むか計算
+    const distBefore = computeSuitDistances(row, state.rules.tunnel);
+    const nextRow = [...row];
+    nextRow[rank] = true;
+    const distAfter = computeSuitDistances(nextRow, state.rules.tunnel);
+
+    let myDistGain = 0;
+    let oppDistGain = 0;
+    let myTrueRescueCount = 0;
+    let oppTrueBenefitCount = 0;
+
+    for (let r = 1; r <= 13; r++) {
+      if (r === rank || row[r]) continue;
+      const gain = distBefore[r] - distAfter[r];
+      if (gain <= 0) continue;
+      const mine = hand.some((c) => c.suit === suit && c.rank === r);
+      if (mine) {
+        myDistGain += gain;
+        myTrueRescueCount++;
+      } else {
+        oppDistGain += gain;
+        oppTrueBenefitCount++;
+      }
+    }
+
+    // トンネル等で反対側から既に開通している自分のカードに無駄に手を割かず、真に距離を縮める手を評価
+    score += myDistGain * 14 + myTrueRescueCount * 16;
+    score -= oppDistGain * 7 * oppPressure.lockMultiplier;
+
+    // 相手がパス上限ギリギリ・手札少ない時はロックの重要度を大幅増幅
+    if (myTrueRescueCount === 0 && oppTrueBenefitCount > 0) {
+      score -= (oppTrueBenefitCount * 56 + 42) * oppPressure.lockMultiplier;
+    } else if (myDownstream === 0 && oppDownstream > 0) {
+      score -= (oppDownstream * 48 + 30) * oppPressure.lockMultiplier;
+    } else {
+      score -= oppDownstream * 14 * oppPressure.lockMultiplier;
+    }
+
+    // 相手が上がり寸前の時は、直後を自分が押さえていない開放手を強く嫌う
+    if (oppPressure.minOppHand <= 3 && !iHaveNextImmediate && oppTrueBenefitCount > 0) {
+      score -= 35;
+    }
+
+    // AやKなどの端札は他に開く先がないため、自分の奥札を救出しない限り優先して消化しても悪くない
+    if (oppTrueBenefitCount === 0 && myTrueRescueCount === 0) {
+      score += 18;
+    }
+
+    return {
+      score,
+      myDownstream: myTrueRescueCount,
+      oppDownstream: oppTrueBenefitCount,
+      isJokerOverwrite: false,
+    };
+  }
+
+  // strong: 既存のバランス型ロック＋救出評価
   if (myDownstream === 0 && oppDownstream > 0) {
     score -= oppDownstream * 48 + 30;
   } else {
     score -= oppDownstream * 14;
   }
 
-  return { score, myDownstream, oppDownstream };
+  return { score, myDownstream, oppDownstream, isJokerOverwrite: false };
 }
 
-export function computeSevensBotAction(state: SevensInternalState): { type: string; payload?: unknown } {
+export function computeSevensBotAction(
+  state: SevensInternalState,
+  difficulty: CpuDifficulty = 'normal'
+): { type: string; payload?: unknown } {
   const bot = state.players[state.turnIndex];
   const hand = bot.hand;
 
-  // 最後の1枚が出せるなら迷わず出して上がる
   const normalPlayable = hand.filter((c) => {
     if (c.suit === 'joker') return false;
     const suit = c.suit as NormalSuit;
@@ -381,6 +487,7 @@ export function computeSevensBotAction(state: SevensInternalState): { type: stri
     return isReplacingJoker || canPlaceNormalCard(suit, c.rank, state);
   });
 
+  // 最後の1枚が出せるなら全難易度で迷わず出して上がる
   if (hand.length === 1 && normalPlayable.length === 1) {
     return { type: 'play', payload: { cardId: normalPlayable[0].id } };
   }
@@ -399,38 +506,198 @@ export function computeSevensBotAction(state: SevensInternalState): { type: stri
   const remainingPasses =
     state.rules.passLimit >= 99 ? 99 : Math.max(0, state.rules.passLimit - bot.passesUsed);
 
+  // 相手の残りパス回数・手札枚数からロック圧力を算出（strongest 用）
+  const activeOpps = state.players.filter(
+    (p, idx) => idx !== state.turnIndex && p.finishRank === null && !p.eliminated
+  );
+  const minOppPasses =
+    activeOpps.length > 0
+      ? Math.min(
+          ...activeOpps.map((p) =>
+            state.rules.passLimit >= 99 ? 99 : Math.max(0, state.rules.passLimit - p.passesUsed)
+          )
+        )
+      : 99;
+  const minOppHand =
+    activeOpps.length > 0 ? Math.min(...activeOpps.map((p) => p.hand.length)) : 99;
+
+  let lockMultiplier = 1.0;
+  if (difficulty === 'strongest') {
+    if (state.rules.passLimit < 99) {
+      if (minOppPasses === 0) lockMultiplier = 2.1; // 次のパスでドボン！徹底ロック
+      else if (minOppPasses === 1) lockMultiplier = 1.65;
+      else if (minOppPasses === 2) lockMultiplier = 1.25;
+    }
+    if (minOppHand <= 3) lockMultiplier = Math.max(lockMultiplier, 1.45);
+  }
+  const oppPressure = { lockMultiplier, minOppHand };
+
   const scoredNormals = normalPlayable.map((c) => {
-    const evalRes = evaluateSevensPlacement(c.suit as NormalSuit, c.rank, hand, state);
+    const evalRes = evaluateSevensPlacement(
+      c.suit as NormalSuit,
+      c.rank,
+      hand,
+      state,
+      difficulty,
+      oppPressure
+    );
     return { card: c, ...evalRes };
   });
   scoredNormals.sort((a, b) => b.score - a.score);
 
-  // ジョーカーの最適配置候補を計算
+  // normal: 戦略パスなし、通常手があればランダムノイズ付きで選択、ジョーカーは通常手がない時だけ使用
+  if (difficulty === 'normal') {
+    if (scoredNormals.length > 0) {
+      const chosen =
+        pickScoredMove(
+          scoredNormals.map((item) => ({ move: item.card, score: item.score })),
+          'normal',
+          { normalNoise: 45, normalTopK: 4 }
+        ) ?? scoredNormals[0].card;
+      return { type: 'play', payload: { cardId: chosen.id } };
+    }
+    if (joker) {
+      const positions = getPlayablePositionsForJoker(state);
+      if (positions.length > 0) {
+        const jCandidates = positions.map((pos) => ({
+          move: pos,
+          score: evaluateSevensPlacement(pos.suit, pos.rank, hand, state, 'normal', oppPressure).score,
+        }));
+        const chosenPos =
+          pickScoredMove(jCandidates, 'normal', { normalNoise: 40, normalTopK: 4 }) ?? positions[0];
+        return {
+          type: 'play',
+          payload: { cardId: joker.id, targetSuit: chosenPos.suit, targetRank: chosenPos.rank },
+        };
+      }
+    }
+    return { type: 'pass' };
+  }
+
+  // ジョーカーの最適配置候補を計算（strong / strongest）
   let bestJokerAction: {
     suit: NormalSuit;
     rank: number;
     score: number;
     myDownstream: number;
+    oppDownstream: number;
+    iHaveExact: boolean;
   } | null = null;
   if (joker) {
     const positions = getPlayablePositionsForJoker(state);
     for (const pos of positions) {
-      const evalRes = evaluateSevensPlacement(pos.suit, pos.rank, hand, state);
-      // 自分がその位置の実カードも持っていれば後で回収・上書きできるのでボーナス
+      const evalRes = evaluateSevensPlacement(
+        pos.suit,
+        pos.rank,
+        hand,
+        state,
+        difficulty,
+        oppPressure
+      );
       const iHaveExact = hand.some((c) => c.suit === pos.suit && c.rank === pos.rank);
-      const jScore = evalRes.score + (iHaveExact ? 25 : 0);
+      // strongestでは実カード持ちなら「将来の安全パス札」を生み出せるため高加点
+      const exactBonus = difficulty === 'strongest' ? (iHaveExact ? 42 : 0) : iHaveExact ? 25 : 0;
+      const jScore = evalRes.score + exactBonus;
       if (!bestJokerAction || jScore > bestJokerAction.score) {
         bestJokerAction = {
           suit: pos.suit,
           rank: pos.rank,
           score: jScore,
           myDownstream: evalRes.myDownstream,
+          oppDownstream: evalRes.oppDownstream,
+          iHaveExact,
         };
       }
     }
   }
 
-  // 自分が奥に複数枚抱えて詰まっている列をジョーカーで開通できるなら積極活用
+  // strongest: パス予算 vs ロック期間・ジョーカー温存・上書き札活用の精密判断
+  if (difficulty === 'strongest') {
+    const overwriteMove = scoredNormals.find((m) => m.isJokerOverwrite);
+    const nonOverwriteNormals = scoredNormals.filter((m) => !m.isJokerOverwrite);
+    const bestNonOverwrite = nonOverwriteNormals[0];
+
+    // 1. ジョーカーで自分の詰まった奥札を一気に開通できるなら積極活用（パス残が少ない時は緊急脱出用に少し温存）
+    const jokerReserveMargin = remainingPasses <= 1 ? 55 : 28;
+    if (
+      joker &&
+      bestJokerAction &&
+      bestJokerAction.myDownstream >= 2 &&
+      (!bestNonOverwrite || bestJokerAction.score > bestNonOverwrite.score + jokerReserveMargin)
+    ) {
+      return {
+        type: 'play',
+        payload: {
+          cardId: joker.id,
+          targetSuit: bestJokerAction.suit,
+          targetRank: bestJokerAction.rank,
+        },
+      };
+    }
+
+    // 2. 生産的な通常手（相手ロックを壊さない手、または自分の奥札を救う手）がある場合
+    if (bestNonOverwrite && bestNonOverwrite.score > -25) {
+      return { type: 'play', payload: { cardId: bestNonOverwrite.card.id } };
+    }
+
+    // 3. 通常手がすべて「相手を利する悪手」しかなく、ジョーカー上書き札（安全パス札）を持っているならそれを切る！
+    if (overwriteMove && (!bestNonOverwrite || bestNonOverwrite.score < -25)) {
+      return { type: 'play', payload: { cardId: overwriteMove.card.id } };
+    }
+
+    // 4. パス予算 vs ロック効果の戦略的パス判定
+    if (bestNonOverwrite) {
+      const unlocksOpponent =
+        bestNonOverwrite.myDownstream === 0 && bestNonOverwrite.oppDownstream >= 1;
+      const canPassSafely = remainingPasses >= 1;
+      const hasPassAdvantage =
+        state.rules.passLimit >= 99 ||
+        remainingPasses > minOppPasses ||
+        (remainingPasses >= 2 && bestNonOverwrite.oppDownstream >= 2);
+      const shouldForceDobon =
+        state.rules.passLimit < 99 &&
+        minOppPasses <= 1 &&
+        remainingPasses >= 1 &&
+        unlocksOpponent;
+
+      if (
+        canPassSafely &&
+        hand.length >= 3 &&
+        ((unlocksOpponent && (shouldForceDobon || (hasPassAdvantage && bestNonOverwrite.oppDownstream >= 2))) ||
+          (bestNonOverwrite.score <= -90 && remainingPasses >= 2))
+      ) {
+        return { type: 'pass' };
+      }
+      return { type: 'play', payload: { cardId: bestNonOverwrite.card.id } };
+    }
+
+    if (overwriteMove) {
+      return { type: 'play', payload: { cardId: overwriteMove.card.id } };
+    }
+
+    // 通常手がない場合：ドボン回避（remainingPasses === 0）または自分の奥を開けるならジョーカー投入
+    if (
+      joker &&
+      bestJokerAction &&
+      (remainingPasses === 0 ||
+        (remainingPasses <= 1 && minOppPasses >= 1) ||
+        bestJokerAction.myDownstream >= 1 ||
+        bestJokerAction.iHaveExact)
+    ) {
+      return {
+        type: 'play',
+        payload: {
+          cardId: joker.id,
+          targetSuit: bestJokerAction.suit,
+          targetRank: bestJokerAction.rank,
+        },
+      };
+    }
+
+    return { type: 'pass' };
+  }
+
+  // strong: 既存の戦術ヒューリスティック（軽いゆらぎ付き）
   if (
     joker &&
     bestJokerAction &&
@@ -449,8 +716,6 @@ export function computeSevensBotAction(state: SevensInternalState): { type: stri
 
   if (scoredNormals.length > 0) {
     const best = scoredNormals[0];
-    // 戦略的パス：出せるカードがすべて「自分は奥に0枚で相手のカードだけを2枚以上解放する悪手」であり、
-    // パス回数に十分な余裕がある場合は意図的にパスして相手をロックする
     if (
       best.myDownstream === 0 &&
       best.oppDownstream >= 2 &&
@@ -459,10 +724,15 @@ export function computeSevensBotAction(state: SevensInternalState): { type: stri
     ) {
       return { type: 'pass' };
     }
-    return { type: 'play', payload: { cardId: best.card.id } };
+    const chosen =
+      pickScoredMove(
+        scoredNormals.map((item) => ({ move: item.card, score: item.score })),
+        'strong',
+        { strongNoise: 12, strongTopK: 2 }
+      ) ?? best.card;
+    return { type: 'play', payload: { cardId: chosen.id } };
   }
 
-  // 通常カードが出せない場合、パス上限が迫っているか自分の列を開拓できるならジョーカーを使う
   if (joker && bestJokerAction && (remainingPasses <= 1 || bestJokerAction.myDownstream >= 1)) {
     return {
       type: 'play',

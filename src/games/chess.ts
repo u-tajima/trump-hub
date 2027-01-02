@@ -1,4 +1,5 @@
-import type { ChessRules, PlayerInfo } from '../types/game';
+import type { ChessRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export type ChessPieceType = 'k' | 'q' | 'r' | 'b' | 'n' | 'p';
 export type ChessColor = 'w' | 'b';
@@ -913,16 +914,41 @@ const PST_KING_END: readonly number[][] = [
   [-50, -30, -30, -30, -30, -30, -30, -50],
 ];
 
-function evaluateBoard(board: (ChessPiece | null)[][], perspective: ChessColor): number {
+const PASSED_PAWN_BONUS = [0, 15, 25, 45, 75, 115, 165, 0] as const;
+
+function evaluateBoard(
+  board: (ChessPiece | null)[][],
+  perspective: ChessColor,
+  enhanced = false
+): number {
   let whiteMaterial = 0;
   let blackMaterial = 0;
+  let whiteBishops = 0;
+  let blackBishops = 0;
+
+  // For passed-pawn detection (used when enhanced = true):
+  // blackMinRow[c] = smallest row of a black pawn on file c (blocks white pawns with row > blackMinRow[c])
+  // whiteMaxRow[c] = largest row of a white pawn on file c (blocks black pawns with row < whiteMaxRow[c])
+  const blackMinRow = enhanced ? [8, 8, 8, 8, 8, 8, 8, 8] : null;
+  const whiteMaxRow = enhanced ? [-1, -1, -1, -1, -1, -1, -1, -1] : null;
 
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {
       const p = board[r][c];
       if (!p || p.type === 'k') continue;
-      if (p.color === 'w') whiteMaterial += PIECE_VALUES[p.type];
-      else blackMaterial += PIECE_VALUES[p.type];
+      if (p.color === 'w') {
+        whiteMaterial += PIECE_VALUES[p.type];
+        if (enhanced) {
+          if (p.type === 'b') whiteBishops++;
+          else if (p.type === 'p' && whiteMaxRow && r > whiteMaxRow[c]) whiteMaxRow[c] = r;
+        }
+      } else {
+        blackMaterial += PIECE_VALUES[p.type];
+        if (enhanced) {
+          if (p.type === 'b') blackBishops++;
+          else if (p.type === 'p' && blackMinRow && r < blackMinRow[c]) blackMinRow[c] = r;
+        }
+      }
     }
   }
 
@@ -944,10 +970,39 @@ function evaluateBoard(board: (ChessPiece | null)[][], perspective: ChessColor):
         case 'q': bonus = PST_QUEEN[pr][c]; break;
         case 'k': bonus = isEndgame ? PST_KING_END[pr][c] : PST_KING_MID[pr][c]; break;
       }
+
+      if (enhanced && p.type === 'p' && blackMinRow && whiteMaxRow) {
+        if (p.color === 'w') {
+          const blocked =
+            blackMinRow[c] < r ||
+            (c > 0 && blackMinRow[c - 1] < r) ||
+            (c < 7 && blackMinRow[c + 1] < r);
+          if (!blocked) {
+            const rank = 7 - r;
+            bonus += Math.round(PASSED_PAWN_BONUS[rank] * (isEndgame ? 1.35 : 1));
+          }
+        } else {
+          const blocked =
+            whiteMaxRow[c] > r ||
+            (c > 0 && whiteMaxRow[c - 1] > r) ||
+            (c < 7 && whiteMaxRow[c + 1] > r);
+          if (!blocked) {
+            const rank = r;
+            bonus += Math.round(PASSED_PAWN_BONUS[rank] * (isEndgame ? 1.35 : 1));
+          }
+        }
+      }
+
       const total = PIECE_VALUES[p.type] + bonus;
       if (p.color === 'w') whiteScore += total;
       else blackScore += total;
     }
+  }
+
+  if (enhanced) {
+    const bishopPairBonus = isEndgame ? 45 : 35;
+    if (whiteBishops >= 2) whiteScore += bishopPairBonus;
+    if (blackBishops >= 2) blackScore += bishopPairBonus;
   }
 
   const diff = whiteScore - blackScore;
@@ -978,6 +1033,8 @@ interface SearchContext {
   maxNodes: number;
   deadline: number;
   aborted: boolean;
+  qDepth: number;
+  enhancedEval: boolean;
 }
 
 function quiescence(
@@ -993,10 +1050,10 @@ function quiescence(
   ctx.nodes++;
   if (ctx.nodes >= ctx.maxNodes || Date.now() >= ctx.deadline) {
     ctx.aborted = true;
-    return evaluateBoard(board, color);
+    return evaluateBoard(board, color, ctx.enhancedEval);
   }
 
-  const standPat = evaluateBoard(board, color);
+  const standPat = evaluateBoard(board, color, ctx.enhancedEval);
   if (qDepth <= 0) return standPat;
   if (standPat >= beta) return beta;
   let localAlpha = Math.max(alpha, standPat);
@@ -1046,7 +1103,7 @@ function negamax(
   ctx.nodes++;
   if (ctx.nodes >= ctx.maxNodes || Date.now() >= ctx.deadline) {
     ctx.aborted = true;
-    return evaluateBoard(board, color);
+    return evaluateBoard(board, color, ctx.enhancedEval);
   }
 
   if (isInsufficientMaterial(board)) {
@@ -1062,7 +1119,7 @@ function negamax(
   }
 
   if (depth <= 0) {
-    return quiescence(board, color, castling, enPassantTarget, alpha, beta, 2, ctx);
+    return quiescence(board, color, castling, enPassantTarget, alpha, beta, ctx.qDepth, ctx);
   }
 
   moves.sort((a, b) => scoreMoveForOrdering(board, b) - scoreMoveForOrdering(board, a));
@@ -1100,8 +1157,22 @@ function negamax(
   return best;
 }
 
+function formatChessBotMove(move: ChessMove): { type: string; payload?: unknown } {
+  return {
+    type: 'move',
+    payload: {
+      fromRow: move.fromRow,
+      fromCol: move.fromCol,
+      toRow: move.toRow,
+      toCol: move.toCol,
+      ...(move.promotion ? { promotion: move.promotion } : {}),
+    },
+  };
+}
+
 export function computeChessBotAction(
-  state: ChessInternalState
+  state: ChessInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
 
@@ -1109,17 +1180,7 @@ export function computeChessBotAction(
   if (legalMoves.length === 0) return null;
 
   if (legalMoves.length === 1) {
-    const m = legalMoves[0];
-    return {
-      type: 'move',
-      payload: {
-        fromRow: m.fromRow,
-        fromCol: m.fromCol,
-        toRow: m.toRow,
-        toCol: m.toCol,
-        ...(m.promotion ? { promotion: m.promotion } : {}),
-      },
-    };
+    return formatChessBotMove(legalMoves[0]);
   }
 
   const color = state.players[state.turnIndex].color;
@@ -1127,22 +1188,77 @@ export function computeChessBotAction(
     (a, b) => scoreMoveForOrdering(state.board, b) - scoreMoveForOrdering(state.board, a)
   );
 
+  // --- normal: depth 1 + qDepth 1 (maxNodes 2500, deadline 35ms), pickScoredMove noise ~40cp ---
+  if (difficulty === 'normal') {
+    const ctx: SearchContext = {
+      nodes: 0,
+      maxNodes: 2500,
+      deadline: Date.now() + 35,
+      aborted: false,
+      qDepth: 1,
+      enhancedEval: false,
+    };
+
+    const scored: { move: ChessMove; score: number }[] = [];
+    for (const move of ordered) {
+      const movingPiece = state.board[move.fromRow][move.fromCol];
+      if (!movingPiece) continue;
+
+      const nextBoard = applyMoveOnBoard(state.board, move);
+      const nextCastling = updateCastlingRights(state.castling, move, movingPiece);
+      const nextEp =
+        movingPiece.type === 'p' && Math.abs(move.toRow - move.fromRow) === 2
+          ? { row: (move.fromRow + move.toRow) / 2, col: move.fromCol }
+          : null;
+
+      let score: number;
+      if (ctx.aborted) {
+        score = evaluateBoard(nextBoard, color, false);
+      } else {
+        score = -negamax(
+          nextBoard,
+          oppositeColor(color),
+          nextCastling,
+          nextEp,
+          0,
+          -Infinity,
+          Infinity,
+          ctx
+        );
+      }
+      scored.push({ move, score });
+      if (score > 40000) {
+        return formatChessBotMove(move);
+      }
+    }
+
+    const chosen = pickScoredMove(scored, 'normal', { normalNoise: 45, normalTopK: 4 });
+    return formatChessBotMove(chosen ?? ordered[0]);
+  }
+
+  // --- strong (depth 2->3, qDepth 2, 16000 nodes, 75ms) & strongest (depth 2->4, qDepth 3, 45000 nodes, 120ms, PV first) ---
+  const isStrongest = difficulty === 'strongest';
+  const depths = isStrongest ? [2, 3, 4] : [2, 3];
   const ctx: SearchContext = {
     nodes: 0,
-    maxNodes: 24000,
-    deadline: Date.now() + 220,
+    maxNodes: isStrongest ? 45000 : 16000,
+    deadline: Date.now() + (isStrongest ? 120 : 75),
     aborted: false,
+    qDepth: isStrongest ? 3 : 2,
+    enhancedEval: isStrongest,
   };
 
   let bestMove = ordered[0];
   let bestScore = -Infinity;
 
-  // Iterative deepening (depth 2 then depth 3) so time budget always yields a strong move
-  for (const searchDepth of [2, 3]) {
+  for (const searchDepth of depths) {
+    if (ctx.aborted || Date.now() >= ctx.deadline) break;
+
     let iterBestMove = ordered[0];
     let iterBestScore = -Infinity;
     let alpha = -Infinity;
     const beta = Infinity;
+    let completedAny = false;
 
     for (const move of ordered) {
       const movingPiece = state.board[move.fromRow][move.fromCol];
@@ -1166,8 +1282,11 @@ export function computeChessBotAction(
         ctx
       );
 
-      // Slight tie-break jitter for variety on equal positions
-      if (!ctx.aborted) {
+      if (ctx.aborted) break;
+      completedAny = true;
+
+      // Slight tie-break jitter for strong; strongest plays pure optimal moves
+      if (!isStrongest) {
         score += (Math.random() - 0.5) * 4;
       }
 
@@ -1178,24 +1297,24 @@ export function computeChessBotAction(
       if (score > alpha) {
         alpha = score;
       }
-      if (ctx.aborted) break;
     }
 
-    if (!ctx.aborted || searchDepth === 2) {
+    if (!ctx.aborted && completedAny) {
+      bestMove = iterBestMove;
+      bestScore = iterBestScore;
+      // Move PV move to the front for dramatically better alpha-beta pruning on next depth
+      const pvIdx = ordered.indexOf(bestMove);
+      if (pvIdx > 0) {
+        ordered.splice(pvIdx, 1);
+        ordered.unshift(bestMove);
+      }
+    } else if (searchDepth === 2 && completedAny) {
       bestMove = iterBestMove;
       bestScore = iterBestScore;
     }
+
     if (ctx.aborted || bestScore > 40000) break;
   }
 
-  return {
-    type: 'move',
-    payload: {
-      fromRow: bestMove.fromRow,
-      fromCol: bestMove.fromCol,
-      toRow: bestMove.toRow,
-      toCol: bestMove.toCol,
-      ...(bestMove.promotion ? { promotion: bestMove.promotion } : {}),
-    },
-  };
+  return formatChessBotMove(bestMove);
 }

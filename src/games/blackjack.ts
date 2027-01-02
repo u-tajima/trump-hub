@@ -1,5 +1,5 @@
 import type { Card } from '../types/card';
-import type { BlackjackRules, PlayerInfo } from '../types/game';
+import type { BlackjackRules, CpuDifficulty, PlayerInfo } from '../types/game';
 import { createDeck, shuffle } from '../utils/deck';
 
 export type BlackjackSubPhase = 'betting' | 'playing' | 'roundEnd';
@@ -45,6 +45,7 @@ export interface BlackjackInternalState {
   subPhase: BlackjackSubPhase;
   phase: 'playing' | 'finished';
   lastLog: string;
+  runningCount?: number; // 公開済みカードに基づく公正なHi-Loランニングカウント
 }
 
 export interface BlackjackClientState {
@@ -85,10 +86,17 @@ function createShoe(deckCount = 4): Card[] {
   return shuffle(cards);
 }
 
-function drawCard(shoe: Card[]): { card: Card; shoe: Card[] } {
-  const nextShoe = shoe.length > 0 ? [...shoe] : createShoe(4);
+function hiLoDelta(card: Card): number {
+  if (card.rank >= 2 && card.rank <= 6) return 1;
+  if (card.rank === 1 || card.rank >= 10) return -1;
+  return 0;
+}
+
+function drawCard(shoe: Card[]): { card: Card; shoe: Card[]; reshuffled: boolean } {
+  const reshuffled = shoe.length === 0;
+  const nextShoe = reshuffled ? createShoe(4) : [...shoe];
   const card = nextShoe.shift()!;
-  return { card, shoe: nextShoe };
+  return { card, shoe: nextShoe, reshuffled };
 }
 
 export function evaluateBlackjackHand(cards: Card[]): BlackjackHandEval {
@@ -122,9 +130,12 @@ function prepareBettingRound(
   playersIn: BlackjackPlayerState[],
   shoeIn: Card[],
   rules: BlackjackRules,
-  round: number
+  round: number,
+  prevRunningCount = 0
 ): BlackjackInternalState {
-  const shoe = shoeIn.length < 30 ? createShoe(4) : [...shoeIn];
+  const reshuffled = shoeIn.length < 30;
+  const shoe = reshuffled ? createShoe(4) : [...shoeIn];
+  const runningCount = reshuffled ? 0 : prevRunningCount;
   const players: BlackjackPlayerState[] = playersIn.map((p) => {
     const out = p.chips <= 0;
     return {
@@ -152,6 +163,7 @@ function prepareBettingRound(
     subPhase: 'betting',
     phase: 'playing',
     lastLog: `ラウンド ${roundLabel}：ベット額を決めて確定してください`,
+    runningCount,
   };
 }
 
@@ -179,6 +191,11 @@ export function initBlackjack(
 function resolveDealerAndSettle(state: BlackjackInternalState): BlackjackInternalState {
   let shoe = [...state.shoe];
   const dealerHand = [...state.dealerHand];
+  let runningCount = state.runningCount ?? 0;
+  // ディーラーのホールカードがここで公開されるためランニングカウントに反映
+  if (dealerHand.length >= 2) {
+    runningCount += hiLoDelta(dealerHand[1]);
+  }
 
   const hasNonBustPlayer = state.players.some(
     (p) => p.bet > 0 && p.status !== 'bust' && p.status !== 'out' && p.status !== 'blackjack'
@@ -193,6 +210,8 @@ function resolveDealerAndSettle(state: BlackjackInternalState): BlackjackInterna
         (state.rules.dealerHitsSoft17 && ev.total === 17 && ev.isSoft);
       if (!shouldHit) break;
       const drawn = drawCard(shoe);
+      if (drawn.reshuffled) runningCount = 0;
+      runningCount += hiLoDelta(drawn.card);
       dealerHand.push(drawn.card);
       shoe = drawn.shoe;
     }
@@ -257,6 +276,7 @@ function resolveDealerAndSettle(state: BlackjackInternalState): BlackjackInterna
     subPhase: 'roundEnd',
     phase: isFinalRound || allBroke ? 'finished' : 'playing',
     lastLog: `ディーラー ${dealerText} — 精算完了！`,
+    runningCount,
   };
 }
 
@@ -277,14 +297,22 @@ function advanceTurnOrSettle(
 
 function dealInitialCards(state: BlackjackInternalState): BlackjackInternalState {
   let shoe = [...state.shoe];
+  let runningCount = state.runningCount ?? 0;
+
   const players = state.players.map((p) => {
     if (p.bet <= 0 || p.status === 'out') {
       return { ...p, hand: [], status: 'out' as BlackjackPlayerStatus };
     }
     const c1 = drawCard(shoe);
+    if (c1.reshuffled) runningCount = 0;
+    runningCount += hiLoDelta(c1.card);
     shoe = c1.shoe;
+
     const c2 = drawCard(shoe);
+    if (c2.reshuffled) runningCount = 0;
+    runningCount += hiLoDelta(c2.card);
     shoe = c2.shoe;
+
     const hand = [c1.card, c2.card];
     const ev = evaluateBlackjackHand(hand);
     return {
@@ -295,8 +323,13 @@ function dealInitialCards(state: BlackjackInternalState): BlackjackInternalState
   });
 
   const d1 = drawCard(shoe);
+  if (d1.reshuffled) runningCount = 0;
+  runningCount += hiLoDelta(d1.card); // アップカードのみ公開扱い
   shoe = d1.shoe;
+
   const d2 = drawCard(shoe);
+  if (d2.reshuffled) runningCount = 0;
+  // d2（ホールカード）は伏せ札なのでここではカウントしない
   shoe = d2.shoe;
   const dealerHand = [d1.card, d2.card];
 
@@ -308,6 +341,7 @@ function dealInitialCards(state: BlackjackInternalState): BlackjackInternalState
     shoe,
     subPhase: 'playing',
     turnIndex: firstPlaying >= 0 ? firstPlaying : 0,
+    runningCount,
     lastLog:
       firstPlaying >= 0
         ? `カード配布完了！${players[firstPlaying].name} のターン`
@@ -332,7 +366,13 @@ export function applyBlackjackAction(
   if (state.subPhase === 'roundEnd') {
     if (action.type === 'nextRound' || action.type === 'nextHand') {
       return {
-        state: prepareBettingRound(state.players, state.shoe, state.rules, state.round + 1),
+        state: prepareBettingRound(
+          state.players,
+          state.shoe,
+          state.rules,
+          state.round + 1,
+          state.runningCount ?? 0
+        ),
       };
     }
     return { state, error: '次のラウンドへ進んでください' };
@@ -398,6 +438,7 @@ export function applyBlackjackAction(
 
   if (action.type === 'hit') {
     const drawn = drawCard(state.shoe);
+    const nextRunningCount = (drawn.reshuffled ? 0 : state.runningCount ?? 0) + hiLoDelta(drawn.card);
     const nextHand = [...current.hand, drawn.card];
     const ev = evaluateBlackjackHand(nextHand);
     const nextStatus: BlackjackPlayerStatus = ev.isBust
@@ -420,6 +461,7 @@ export function applyBlackjackAction(
       ...state,
       players,
       shoe: drawn.shoe,
+      runningCount: nextRunningCount,
       lastLog: log,
     };
 
@@ -450,6 +492,7 @@ export function applyBlackjackAction(
       return { state, error: 'ダブルダウンに必要なチップが不足しています' };
     }
     const drawn = drawCard(state.shoe);
+    const nextRunningCount = (drawn.reshuffled ? 0 : state.runningCount ?? 0) + hiLoDelta(drawn.card);
     const nextHand = [...current.hand, drawn.card];
     const ev = evaluateBlackjackHand(nextHand);
     const nextStatus: BlackjackPlayerStatus = ev.isBust ? 'bust' : 'stand';
@@ -470,6 +513,7 @@ export function applyBlackjackAction(
       ...state,
       players,
       shoe: drawn.shoe,
+      runningCount: nextRunningCount,
       lastLog: ev.isBust
         ? `${current.name} がダブルダウン → ${ev.total} でバースト！`
         : `${current.name} がダブルダウン → ${ev.total} でスタンド`,
@@ -522,9 +566,81 @@ export function sanitizeBlackjackState(
   };
 }
 
+function getBlackjackTrueCount(state: BlackjackInternalState): number {
+  let rc = state.runningCount;
+  if (typeof rc !== 'number') {
+    // テスト等でrunningCount未設定の場合は現在公開中のカードから算出（ホールカードは非公開）
+    rc = 0;
+    for (const p of state.players) {
+      for (const c of p.hand) rc += hiLoDelta(c);
+    }
+    const visibleDealer =
+      state.subPhase === 'playing' && state.dealerHand.length >= 2
+        ? [state.dealerHand[0]]
+        : state.dealerHand;
+    for (const c of visibleDealer) rc += hiLoDelta(c);
+  }
+  const decksRemaining = Math.max(0.5, state.shoe.length / 52);
+  return rc / decksRemaining;
+}
+
+function chooseBasicStrategyAction(
+  ev: BlackjackHandEval,
+  dealerVal: number,
+  canDouble: boolean,
+  dealerHitsSoft17: boolean
+): 'hit' | 'stand' | 'double' {
+  // ソフトハンド（フルテーブル）
+  if (ev.isSoft) {
+    if (ev.total >= 20) return 'stand';
+    if (ev.total === 19) {
+      if (dealerHitsSoft17 && dealerVal === 6 && canDouble) return 'double';
+      return 'stand';
+    }
+    if (ev.total === 18) {
+      const doubleRange = dealerHitsSoft17
+        ? dealerVal >= 2 && dealerVal <= 6
+        : dealerVal >= 3 && dealerVal <= 6;
+      if (doubleRange) return canDouble ? 'double' : 'stand';
+      return dealerVal >= 9 ? 'hit' : 'stand';
+    }
+    if (ev.total === 17) {
+      return canDouble && dealerVal >= 3 && dealerVal <= 6 ? 'double' : 'hit';
+    }
+    if (ev.total === 15 || ev.total === 16) {
+      return canDouble && dealerVal >= 4 && dealerVal <= 6 ? 'double' : 'hit';
+    }
+    if (ev.total === 13 || ev.total === 14) {
+      return canDouble && (dealerVal === 5 || dealerVal === 6) ? 'double' : 'hit';
+    }
+    return 'hit';
+  }
+
+  // ハードハンド（フルテーブル）
+  if (ev.total >= 17) return 'stand';
+  if (ev.total === 11) {
+    if (canDouble && (dealerVal <= 10 || dealerHitsSoft17)) return 'double';
+    return 'hit';
+  }
+  if (ev.total === 10) {
+    return canDouble && dealerVal <= 9 ? 'double' : 'hit';
+  }
+  if (ev.total === 9) {
+    return canDouble && dealerVal >= 3 && dealerVal <= 6 ? 'double' : 'hit';
+  }
+  if (ev.total <= 8) return 'hit';
+
+  if (ev.total === 12) {
+    return dealerVal >= 4 && dealerVal <= 6 ? 'stand' : 'hit';
+  }
+  // 13..16
+  return dealerVal >= 2 && dealerVal <= 6 ? 'stand' : 'hit';
+}
+
 export function computeBlackjackBotAction(
   state: BlackjackInternalState,
-  botId?: string
+  botId?: string,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing' || state.subPhase === 'roundEnd') return null;
 
@@ -535,9 +651,86 @@ export function computeBlackjackBotAction(
     if (!bot || bot.chips <= 0) return null;
 
     const minBet = Math.min(bot.chips, Math.max(1, state.rules.minBet));
-    const multiplier = Math.random() < 0.25 ? 2 : 1;
-    const amount = Math.min(bot.chips, Math.max(minBet, minBet * multiplier));
-    return { type: 'placeBet', payload: { amount } };
+    const clampBet = (raw: number) =>
+      Math.max(minBet, Math.min(bot.chips, Math.floor(raw)));
+
+    // === NORMAL: フラット・ランダム少額ベット ===
+    if (difficulty === 'normal') {
+      const multiplier = Math.random() < 0.25 ? 2 : 1;
+      return { type: 'placeBet', payload: { amount: clampBet(minBet * multiplier) } };
+    }
+
+    // === STRONG: バンクロール規律ベット ===
+    if (difficulty === 'strong') {
+      const bankrollCap = Math.max(minBet, Math.floor(bot.chips * 0.1));
+      const baseUnit = Math.min(bankrollCap, bot.chips >= minBet * 20 ? minBet * 2 : minBet);
+      const isLate = state.rules.rounds > 0 && state.round >= state.rules.rounds - 1;
+      const otherMax = Math.max(
+        0,
+        ...state.players
+          .filter((p) => p.id !== bot.id)
+          .map((p) => p.chips + p.bet)
+      );
+      if (isLate && otherMax > bot.chips) {
+        const catchUp = Math.min(Math.floor(bot.chips * 0.4), otherMax - bot.chips + minBet);
+        return { type: 'placeBet', payload: { amount: clampBet(Math.max(baseUnit, catchUp)) } };
+      }
+      return { type: 'placeBet', payload: { amount: clampBet(baseUnit) } };
+    }
+
+    // === STRONGEST: 公正なHi-Loトゥルーカウント別1x〜5xスプレッド + 終盤トーナメント最適化 ===
+    const tc = getBlackjackTrueCount(state);
+    let spreadMult = 1;
+    if (tc >= 4) spreadMult = 5;
+    else if (tc >= 3) spreadMult = 4;
+    else if (tc >= 2) spreadMult = 3;
+    else if (tc >= 1) spreadMult = 2;
+
+    // 資金管理：通常ラウンドではスタックの25%を上限にする
+    let targetBet = Math.min(Math.floor(bot.chips * 0.25), minBet * spreadMult);
+    targetBet = Math.max(minBet, targetBet);
+
+    if (state.rules.rounds > 0) {
+      const roundsLeft = state.rules.rounds - state.round;
+      const others = state.players.filter((p) => p.id !== bot.id);
+      if (others.length > 0) {
+        const topOther = Math.max(...others.map((p) => p.chips + p.bet));
+        const maxConfirmedOtherWin = Math.max(
+          ...others.map((p) => (p.betConfirmed ? p.chips + p.bet * 2 : p.chips + p.bet))
+        );
+
+        if (roundsLeft === 0) {
+          // 最終ラウンド：リードしていれば防衛ロック、ビハインドなら逆転必須額を算出
+          if (bot.chips > topOther) {
+            // 既に確定済みの2位が勝っても届かないなら最小ベットで完全逃げ切り
+            if (bot.chips - minBet > maxConfirmedOtherWin) {
+              targetBet = minBet;
+            } else {
+              // 2位の追い上げをカバーする最小限のベット
+              const cover = Math.max(minBet, maxConfirmedOtherWin - bot.chips + minBet);
+              targetBet = Math.min(Math.floor(bot.chips * 0.5), cover);
+            }
+          } else {
+            const deficit = topOther - bot.chips;
+            // 勝てば +bet で逆転できる額を賭ける（届かない場合はオールイン）
+            targetBet = Math.min(bot.chips, Math.max(minBet, deficit + minBet));
+          }
+        } else if (roundsLeft === 1) {
+          // 残り2ラウンド：大差で負けている時は強めに寄せる
+          const deficit = topOther - bot.chips;
+          if (deficit > minBet * 4) {
+            targetBet = Math.min(
+              Math.floor(bot.chips * 0.45),
+              Math.max(targetBet, Math.ceil(deficit * 0.6))
+            );
+          } else if (bot.chips > topOther + minBet * 4 && tc < 2) {
+            targetBet = minBet;
+          }
+        }
+      }
+    }
+
+    return { type: 'placeBet', payload: { amount: clampBet(targetBet) } };
   }
 
   const bot = state.players[state.turnIndex];
@@ -553,28 +746,72 @@ export function computeBlackjackBotAction(
 
   const canDouble = bot.hand.length === 2 && bot.chips >= bot.bet;
 
-  // ベーシックストラテジー準拠の簡易判定
-  if (ev.isSoft) {
-    if (ev.total >= 19) return { type: 'stand' };
-    if (ev.total === 18) {
-      if (canDouble && dealerVal >= 3 && dealerVal <= 6) return { type: 'double' };
-      return dealerVal >= 9 ? { type: 'hit' } : { type: 'stand' };
+  // === NORMAL: 人間らしい不完全プレイ（16 vs 7-Aでたまにスタンド、12 vs 4-6でたまにヒット、ダブル少なめ） ===
+  if (difficulty === 'normal') {
+    if (ev.isSoft) {
+      if (ev.total >= 19) return { type: 'stand' };
+      if (ev.total === 18) {
+        return dealerVal >= 9 ? { type: 'hit' } : { type: 'stand' };
+      }
+      if (ev.total === 17 && Math.random() < 0.25) return { type: 'stand' };
+      return { type: 'hit' };
     }
-    if (canDouble && ev.total >= 16 && dealerVal >= 4 && dealerVal <= 6) {
+
+    if (ev.total >= 17) return { type: 'stand' };
+    if (ev.total === 11 && canDouble && Math.random() < 0.4) return { type: 'double' };
+    if (ev.total === 10 && canDouble && dealerVal <= 8 && Math.random() < 0.25) {
       return { type: 'double' };
     }
-    return { type: 'hit' };
+    if (ev.total <= 11) return { type: 'hit' };
+    if (ev.total === 12) {
+      if (dealerVal >= 4 && dealerVal <= 6) {
+        return Math.random() < 0.3 ? { type: 'hit' } : { type: 'stand' };
+      }
+      return { type: 'hit' };
+    }
+    if (ev.total === 16 && dealerVal >= 7 && Math.random() < 0.35) {
+      return { type: 'stand' };
+    }
+    return dealerVal >= 2 && dealerVal <= 6 ? { type: 'stand' } : { type: 'hit' };
   }
 
-  // ハードハンド
-  if (ev.total >= 17) return { type: 'stand' };
-  if (ev.total === 11 && canDouble) return { type: 'double' };
-  if (ev.total === 10 && canDouble && dealerVal <= 9) return { type: 'double' };
-  if (ev.total <= 11) return { type: 'hit' };
-
-  // 12〜16
-  if (ev.total === 12) {
-    return dealerVal >= 4 && dealerVal <= 6 ? { type: 'stand' } : { type: 'hit' };
+  // === STRONG: dealerHitsSoft17準拠のフルベーシックストラテジー ===
+  if (difficulty === 'strong') {
+    const action = chooseBasicStrategyAction(
+      ev,
+      dealerVal,
+      canDouble,
+      state.rules.dealerHitsSoft17
+    );
+    return { type: action };
   }
-  return dealerVal >= 2 && dealerVal <= 6 ? { type: 'stand' } : { type: 'hit' };
+
+  // === STRONGEST: フルベーシックストラテジー + Illustrious 18 主要インデックス逸脱 ===
+  const tc = getBlackjackTrueCount(state);
+  if (!ev.isSoft) {
+    // Illustrious 18 の主要デビエーション
+    if (ev.total === 16 && dealerVal === 10) return { type: tc >= 0 ? 'stand' : 'hit' };
+    if (ev.total === 15 && dealerVal === 10) return { type: tc >= 4 ? 'stand' : 'hit' };
+    if (ev.total === 10 && dealerVal === 10 && canDouble && tc >= 4) return { type: 'double' };
+    if (ev.total === 12 && dealerVal === 3) return { type: tc >= 2 ? 'stand' : 'hit' };
+    if (ev.total === 12 && dealerVal === 2) return { type: tc >= 3 ? 'stand' : 'hit' };
+    if (ev.total === 11 && dealerVal === 11 && canDouble && tc >= 1) return { type: 'double' };
+    if (ev.total === 9 && dealerVal === 2 && canDouble && tc >= 1) return { type: 'double' };
+    if (ev.total === 10 && dealerVal === 11 && canDouble && tc >= 4) return { type: 'double' };
+    if (ev.total === 9 && dealerVal === 7 && canDouble && tc >= 3) return { type: 'double' };
+    if (ev.total === 16 && dealerVal === 9) return { type: tc >= 5 ? 'stand' : 'hit' };
+    if (ev.total === 13 && dealerVal === 2) return { type: tc <= -1 ? 'hit' : 'stand' };
+    if (ev.total === 12 && dealerVal === 4) return { type: tc < 0 ? 'hit' : 'stand' };
+    if (ev.total === 12 && dealerVal === 5) return { type: tc <= -2 ? 'hit' : 'stand' };
+    if (ev.total === 12 && dealerVal === 6) return { type: tc <= -1 ? 'hit' : 'stand' };
+    if (ev.total === 13 && dealerVal === 3) return { type: tc <= -2 ? 'hit' : 'stand' };
+  }
+
+  const action = chooseBasicStrategyAction(
+    ev,
+    dealerVal,
+    canDouble,
+    state.rules.dealerHitsSoft17
+  );
+  return { type: action };
 }

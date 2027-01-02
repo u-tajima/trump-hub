@@ -520,31 +520,93 @@ export const AirHockeyBoard: React.FC<AirHockeyBoardProps> = ({
       if (curCpu && curState.phase === 'playing') {
         const cpu = sim.mallets[1];
         const puck = sim.puck;
-        const aiSpeed = isFast ? 12.5 : 9.8;
+        const diff = curState.players[1].botDifficulty ?? 'normal';
+        const aiSpeed =
+          diff === 'strongest'
+            ? isFast
+              ? 18.5
+              : 15.2
+            : diff === 'strong'
+            ? isFast
+              ? 14.2
+              : 11.4
+            : isFast
+            ? 10.6
+            : 8.4;
+
+        // 壁バウンドを考慮したパックX座標の予測（strong/strongestで使用）
+        const predictPuckXWithBounce = (targetY: number, maxFrames: number): number => {
+          if (puck.vy >= -0.4) return puck.x;
+          const frames = Math.min(maxFrames, Math.max(0, (puck.y - targetY) / Math.abs(puck.vy)));
+          let px = puck.x + puck.vx * frames;
+          const minX = WALL_PAD + PUCK_R;
+          const maxX = TABLE_W - WALL_PAD - PUCK_R;
+          const span = maxX - minX;
+          if (span <= 0) return TABLE_W / 2;
+          let rel = px - minX;
+          // 反射を折りたたむ
+          const period = span * 2;
+          rel = ((rel % period) + period) % period;
+          if (rel > span) rel = period - rel;
+          px = minX + rel;
+          return px;
+        };
 
         let desiredX = TABLE_W / 2;
-        let desiredY = 128;
+        let desiredY = diff === 'strongest' ? 112 : 128;
 
         if (sim.goalPauseFrames <= 0) {
-          const puckInTopHalf = puck.y < TABLE_H * 0.52;
+          const attackLine =
+            diff === 'strongest' ? TABLE_H * 0.56 : diff === 'strong' ? TABLE_H * 0.53 : TABLE_H * 0.48;
+          const puckInTopHalf = puck.y < attackLine;
+
           if (puckInTopHalf) {
-            // 攻め: パックの少し後ろに回り込んで下ゴールへ打ち返す
             if (puck.y < cpu.y - 10) {
-              // パックがCPUより後ろ（自ゴール寄り）にいるときは横から回り込む
-              desiredX = puck.x < TABLE_W / 2 ? puck.x + 68 : puck.x - 68;
-              desiredY = Math.max(WALL_PAD + MALLET_R + 12, puck.y - 40);
+              // パックがCPUより後ろ（自ゴール寄り）にいるときは横から素早く回り込む
+              const sideOffset = diff === 'strongest' ? 58 : 68;
+              desiredX = puck.x < TABLE_W / 2 ? puck.x + sideOffset : puck.x - sideOffset;
+              desiredY = Math.max(WALL_PAD + MALLET_R + 10, puck.y - (diff === 'strongest' ? 34 : 40));
+            } else if (diff === 'strongest') {
+              // 最強: 相手ゴール（または空いているコース）を狙う角度をつけて強打
+              const leadFrames = clamp(Math.hypot(puck.x - cpu.x, puck.y - cpu.y) / (aiSpeed * 1.4), 1, 8);
+              const px = clamp(puck.x + puck.vx * leadFrames, WALL_PAD + PUCK_R, TABLE_W - WALL_PAD - PUCK_R);
+              const py = clamp(puck.y + puck.vy * leadFrames, WALL_PAD + MALLET_R + 8, TABLE_H / 2 - MALLET_R);
+              // 相手マレットの位置を見て逆サイドのゴール隅を狙う
+              const opp = sim.mallets[0];
+              const aimGoalX = opp.x < TABLE_W / 2 ? GOAL_RIGHT - 34 : GOAL_LEFT + 34;
+              const toGoalX = aimGoalX - px;
+              const toGoalY = TABLE_H - WALL_PAD - py;
+              const toGoalLen = Math.max(1, Math.hypot(toGoalX, toGoalY));
+              // パックの後ろ（狙い線の反対側）から打ち抜く
+              const offsetDist = Math.hypot(px - cpu.x, py - cpu.y) < 110 ? 10 : 28;
+              desiredX = px - (toGoalX / toGoalLen) * offsetDist;
+              desiredY = py - (toGoalY / toGoalLen) * offsetDist;
+            } else if (diff === 'strong') {
+              const leadFrames = 3.5;
+              desiredX = puck.x + puck.vx * leadFrames;
+              desiredY = puck.y - 12;
             } else {
-              desiredX = puck.x + puck.vx * 3;
-              desiredY = puck.y - 14;
+              // 普通: わずかに反応遅れ・予測浅め
+              desiredX = puck.x + puck.vx * 1.5;
+              desiredY = puck.y - 20;
             }
           } else {
             // 守り: ゴール前でパックの予測Xに追従
-            const predictedX =
-              puck.vy < -1
-                ? puck.x + puck.vx * Math.min(24, (puck.y - 135) / Math.abs(puck.vy))
-                : puck.x;
-            desiredX = clamp(predictedX, GOAL_LEFT - 10, GOAL_RIGHT + 10);
-            desiredY = 118;
+            const defendY = diff === 'strongest' ? 108 : 118;
+            let predictedX = puck.x;
+            if (diff === 'strongest') {
+              predictedX = predictPuckXWithBounce(defendY, 44);
+            } else if (diff === 'strong') {
+              predictedX = predictPuckXWithBounce(defendY, 26);
+            } else {
+              predictedX =
+                puck.vy < -1
+                  ? puck.x + puck.vx * Math.min(14, (puck.y - 135) / Math.abs(puck.vy))
+                  : TABLE_W / 2 + (puck.x - TABLE_W / 2) * 0.65;
+            }
+            const guardMargin = diff === 'strongest' ? 24 : 10;
+            desiredX = clamp(predictedX, GOAL_LEFT - guardMargin, GOAL_RIGHT + guardMargin);
+            desiredY = defendY;
           }
         }
 

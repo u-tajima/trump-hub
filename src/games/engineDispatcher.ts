@@ -1,3 +1,4 @@
+import { resolveBotDifficulty } from './botUtils';
 import {
   applyAirHockeyAction,
   type AirHockeyInternalState,
@@ -707,8 +708,14 @@ export function sanitizeGameState(gameId: GameId, state: AnyInternalState, playe
 /**
  * ホスト側で定期的に呼ばれ、Botの思考やタイムアウト処理を進める
  */
-export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInternalState | null {
+export function tickGameEngine(
+  gameId: GameId,
+  state: AnyInternalState,
+  players?: PlayerInfo[]
+): AnyInternalState | null {
   if (state.phase !== 'playing') return null;
+
+  const diffOf = (botId: string) => resolveBotDifficulty(players, botId);
 
   switch (gameId) {
     case 'scoreboard':
@@ -718,28 +725,28 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const actorId = s.pendingEffect ? s.pendingEffect.playerId : s.players[s.turnIndex]?.id;
       const actor = s.players.find((p) => p.id === actorId);
       if (!actor?.isBot) return null;
-      const act = computeDaifugoBotAction(s);
+      const act = computeDaifugoBotAction(s, diffOf(actor.id));
       return applyDaifugoAction(s, actor.id, act).state;
     }
     case 'sevens': {
       const s = state as SevensInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeSevensBotAction(s);
+      const act = computeSevensBotAction(s, diffOf(current.id));
       return applySevensAction(s, current.id, act).state;
     }
     case 'oldmaid': {
       const s = state as OldMaidInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeOldMaidBotAction(s);
+      const act = computeOldMaidBotAction(s, diffOf(current.id));
       return applyOldMaidAction(s, current.id, act).state;
     }
     case 'speed': {
       const s = state as SpeedInternalState;
       const bot = s.players.find((p) => p.isBot);
       if (!bot) return null;
-      const act = computeSpeedBotAction(s, bot.id);
+      const act = computeSpeedBotAction(s, bot.id, diffOf(bot.id));
       if (!act) return null;
       return applySpeedAction(s, bot.id, act).state;
     }
@@ -750,7 +757,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
         // Bot のダウト判定（1回のウィンドウにつき各Botは1度だけ判定する）
         for (const p of s.players) {
           if (p.isBot && p.id !== s.lastPlay?.playerId && !decided.includes(p.id)) {
-            const act = computeDoubtBotAction(s, p.id);
+            const act = computeDoubtBotAction(s, p.id, diffOf(p.id));
             if (act) return applyDoubtAction(s, p.id, act).state;
             return applyDoubtAction(s, p.id, { type: 'passDoubt' }).state;
           }
@@ -764,7 +771,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'play') {
         const current = s.players[s.turnIndex];
         if (!current?.isBot) return null;
-        const act = computeDoubtBotAction(s, current.id);
+        const act = computeDoubtBotAction(s, current.id, diffOf(current.id));
         if (!act) return null;
         return applyDoubtAction(s, current.id, act).state;
       }
@@ -778,7 +785,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       }
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeMemoryBotAction(s);
+      const act = computeMemoryBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyMemoryAction(s, current.id, act).state;
     }
@@ -787,7 +794,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'showdown') return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computePokerBotAction(s);
+      const act = computePokerBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyPokerAction(s, current.id, act).state;
     }
@@ -796,7 +803,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'showdown') return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeHoldemBotAction(s);
+      const act = computeHoldemBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyHoldemAction(s, current.id, act).state;
     }
@@ -804,7 +811,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as ReversiInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeReversiBotAction(s);
+      const act = computeReversiBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyReversiAction(s, current.id, act).state;
     }
@@ -812,7 +819,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as GomokuInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeGomokuBotAction(s);
+      const act = computeGomokuBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyGomokuAction(s, current.id, act).state;
     }
@@ -820,7 +827,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as Connect4InternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeConnect4BotAction(s);
+      const act = computeConnect4BotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyConnect4Action(s, current.id, act).state;
     }
@@ -828,7 +835,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as ShogiInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeShogiBotAction(s);
+      const act = computeShogiBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyShogiAction(s, current.id, act).state;
     }
@@ -836,7 +843,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as ChessInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeChessBotAction(s);
+      const act = computeChessBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyChessAction(s, current.id, act).state;
     }
@@ -845,13 +852,13 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'scoring') {
         const bot = s.players.find((p) => p.isBot && !p.scoringAgreed);
         if (!bot) return null;
-        const act = computeIgoBotAction(s);
+        const act = computeIgoBotAction(s, diffOf(bot.id));
         if (!act) return null;
         return applyIgoAction(s, bot.id, act).state;
       }
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeIgoBotAction(s);
+      const act = computeIgoBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyIgoAction(s, current.id, act).state;
     }
@@ -861,7 +868,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as ChinchiroInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeChinchiroBotAction(s);
+      const act = computeChinchiroBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyChinchiroAction(s, current.id, act).state;
     }
@@ -877,7 +884,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase !== 'betting') return null;
       const bot = s.players.find((p) => p.isBot && !p.confirmed);
       if (!bot) return null;
-      const act = computeRouletteBotAction(s, bot.id);
+      const act = computeRouletteBotAction(s, bot.id, diffOf(bot.id));
       if (!act) return null;
       return applyRouletteAction(s, bot.id, act).state;
     }
@@ -885,7 +892,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as Crazy8InternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCrazy8BotAction(s);
+      const act = computeCrazy8BotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCrazy8Action(s, current.id, act).state;
     }
@@ -895,13 +902,13 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'betting') {
         const bot = s.players.find((p) => p.isBot && !p.betConfirmed && p.status !== 'out');
         if (!bot) return null;
-        const act = computeBlackjackBotAction(s, bot.id);
+        const act = computeBlackjackBotAction(s, bot.id, diffOf(bot.id));
         if (!act) return null;
         return applyBlackjackAction(s, bot.id, act).state;
       }
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeBlackjackBotAction(s, current.id);
+      const act = computeBlackjackBotAction(s, current.id, diffOf(current.id));
       if (!act) return null;
       return applyBlackjackAction(s, current.id, act).state;
     }
@@ -910,7 +917,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'showdown') return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeIndianPokerBotAction(s);
+      const act = computeIndianPokerBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyIndianPokerAction(s, current.id, act).state;
     }
@@ -918,7 +925,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as MancalaInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeMancalaBotAction(s);
+      const act = computeMancalaBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyMancalaAction(s, current.id, act).state;
     }
@@ -926,7 +933,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as DotsAndBoxesInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeDotsAndBoxesBotAction(s);
+      const act = computeDotsAndBoxesBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyDotsAndBoxesAction(s, current.id, act).state;
     }
@@ -939,7 +946,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       }
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeBattleshipBotAction(s);
+      const act = computeBattleshipBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyBattleshipAction(s, current.id, act).state;
     }
@@ -947,7 +954,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as HitAndBlowInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeHitAndBlowBotAction(s);
+      const act = computeHitAndBlowBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyHitAndBlowAction(s, current.id, act).state;
     }
@@ -956,7 +963,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (Date.now() < s.nextBotActionAt) return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCarromBotAction(s);
+      const act = computeCarromBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCarromAction(s, current.id, act).state;
     }
@@ -966,7 +973,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as YachtInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeYachtBotAction(s);
+      const act = computeYachtBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyYachtAction(s, current.id, act).state;
     }
@@ -975,7 +982,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (s.subPhase === 'reveal') return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeLiarsDiceBotAction(s);
+      const act = computeLiarsDiceBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyLiarsDiceAction(s, current.id, act).state;
     }
@@ -983,7 +990,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as HexInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeHexBotAction(s);
+      const act = computeHexBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyHexAction(s, current.id, act).state;
     }
@@ -991,7 +998,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as CheckersInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCheckersBotAction(s);
+      const act = computeCheckersBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCheckersAction(s, current.id, act).state;
     }
@@ -999,7 +1006,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as BackgammonInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeBackgammonBotAction(s);
+      const act = computeBackgammonBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyBackgammonAction(s, current.id, act).state;
     }
@@ -1012,7 +1019,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       }
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeGunjinShogiBotAction(s);
+      const act = computeGunjinShogiBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyGunjinShogiAction(s, current.id, act).state;
     }
@@ -1021,7 +1028,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (Date.now() < s.nextBotActionAt) return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCoinSoccerBotAction(s);
+      const act = computeCoinSoccerBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCoinSoccerAction(s, current.id, act).state;
     }
@@ -1030,7 +1037,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       if (Date.now() < s.nextBotActionAt) return null;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCrokinoleBotAction(s);
+      const act = computeCrokinoleBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCrokinoleAction(s, current.id, act).state;
     }
@@ -1042,7 +1049,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as GobbletInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeGobbletBotAction(s);
+      const act = computeGobbletBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyGobbletAction(s, current.id, act).state;
     }
@@ -1050,7 +1057,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as CorridorInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCorridorBotAction(s);
+      const act = computeCorridorBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCorridorAction(s, current.id, act).state;
     }
@@ -1058,7 +1065,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as TowerClimbInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeTowerClimbBotAction(s);
+      const act = computeTowerClimbBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyTowerClimbAction(s, current.id, act).state;
     }
@@ -1066,7 +1073,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as CardShogiInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeCardShogiBotAction(s);
+      const act = computeCardShogiBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyCardShogiAction(s, current.id, act).state;
     }
@@ -1074,7 +1081,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as HexPushInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeHexPushBotAction(s);
+      const act = computeHexPushBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyHexPushAction(s, current.id, act).state;
     }
@@ -1082,7 +1089,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as HasamiShogiInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeHasamiShogiBotAction(s);
+      const act = computeHasamiShogiBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyHasamiShogiAction(s, current.id, act).state;
     }
@@ -1090,7 +1097,7 @@ export function tickGameEngine(gameId: GameId, state: AnyInternalState): AnyInte
       const s = state as Connect4_3DInternalState;
       const current = s.players[s.turnIndex];
       if (!current?.isBot) return null;
-      const act = computeConnect4_3DBotAction(s);
+      const act = computeConnect4_3DBotAction(s, diffOf(current.id));
       if (!act) return null;
       return applyConnect4_3DAction(s, current.id, act).state;
     }

@@ -348,11 +348,26 @@ export type GameRulesMap = {
   liarsdice: LiarsDiceRules;
 };
 
+export type CpuDifficulty = 'normal' | 'strong' | 'strongest';
+
+export const CPU_DIFFICULTY_OPTIONS: { value: CpuDifficulty; label: string }[] = [
+  { value: 'normal', label: '普通' },
+  { value: 'strong', label: '強い' },
+  { value: 'strongest', label: '最強' },
+];
+
+export const CPU_DIFFICULTY_LABELS: Record<CpuDifficulty, string> = {
+  normal: '普通',
+  strong: '強い',
+  strongest: '最強',
+};
+
 export interface PlayerInfo {
   id: string;
   name: string;
   isHost: boolean;
   isBot: boolean;
+  botDifficulty?: CpuDifficulty;
   isLocal?: boolean;
   connected: boolean;
 }

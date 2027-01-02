@@ -1,4 +1,5 @@
-import type { CheckersRules, PlayerInfo } from '../types/game';
+import type { CheckersRules, CpuDifficulty, PlayerInfo } from '../types/game';
+import { pickScoredMove } from './botUtils';
 
 export interface CheckersPiece {
   owner: 0 | 1;
@@ -373,8 +374,158 @@ function cloneBoard(board: (CheckersPiece | null)[][]): (CheckersPiece | null)[]
   return board.map((r) => r.map((c) => (c ? { ...c } : null)));
 }
 
+function applyCheckersMoveSim(
+  board: (CheckersPiece | null)[][],
+  m: CheckersMove
+): { nextBoard: (CheckersPiece | null)[][]; continues: boolean } {
+  const nextBoard = cloneBoard(board);
+  const piece = nextBoard[m.fromRow][m.fromCol]!;
+  nextBoard[m.fromRow][m.fromCol] = null;
+  if (m.captured) {
+    nextBoard[m.captured.row][m.captured.col] = null;
+  }
+  const reachedBack =
+    (piece.owner === 0 && m.toRow === 0) || (piece.owner === 1 && m.toRow === BOARD_SIZE - 1);
+  const justPromoted = !piece.king && reachedBack;
+  if (justPromoted) piece.king = true;
+  nextBoard[m.toRow][m.toCol] = piece;
+  const continues =
+    m.captured !== null && !justPromoted && getCapturesFrom(nextBoard, m.toRow, m.toCol).length > 0;
+  return { nextBoard, continues };
+}
+
+function evaluateCheckersBoard(
+  board: (CheckersPiece | null)[][],
+  botSide: 0 | 1,
+  advanced: boolean
+): number {
+  let score = 0;
+  let myCount = 0;
+  let oppCount = 0;
+  const myKings: CheckersCoord[] = [];
+  const oppPieces: CheckersCoord[] = [];
+
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const p = board[r][c];
+      if (!p) continue;
+      const isMe = p.owner === botSide;
+      const sign = isMe ? 1 : -1;
+      if (isMe) myCount++;
+      else oppCount++;
+
+      let val = p.king ? 175 : 100;
+      if (!p.king) {
+        const adv = p.owner === 0 ? 7 - r : r;
+        val += adv * 6;
+        // バックランク防衛ボーナス
+        if ((p.owner === 0 && r === 7) || (p.owner === 1 && r === 0)) {
+          val += 14;
+        }
+      } else if (isMe) {
+        myKings.push({ row: r, col: c });
+      }
+      if (!isMe) oppPieces.push({ row: r, col: c });
+
+      // 中央支配と盤端安全性
+      const center = 3.5 - Math.abs(c - 3.5);
+      val += center * 3.5;
+      if (c === 0 || c === 7) val += 5;
+
+      score += sign * val;
+    }
+  }
+
+  if (oppCount === 0) return 50000;
+  if (myCount === 0) return -50000;
+
+  // 終盤キング接近ボーナス（相手を追い詰める）
+  if (advanced && myCount > oppCount && myKings.length > 0 && oppPieces.length > 0) {
+    let minDistSum = 0;
+    for (const k of myKings) {
+      let minD = 99;
+      for (const o of oppPieces) {
+        const d = Math.abs(k.row - o.row) + Math.abs(k.col - o.col);
+        if (d < minD) minD = d;
+      }
+      minDistSum += minD;
+    }
+    score -= minDistSum * 4;
+  }
+
+  return score;
+}
+
+interface CheckersSearchCtx {
+  deadline: number;
+  aborted: boolean;
+  nodes: number;
+  forcedCapture: boolean;
+  advanced: boolean;
+}
+
+function checkersMinimax(
+  board: (CheckersPiece | null)[][],
+  depth: number,
+  alpha: number,
+  beta: number,
+  currentSide: 0 | 1,
+  botSide: 0 | 1,
+  continueFrom: CheckersCoord | null,
+  ctx: CheckersSearchCtx
+): number {
+  ctx.nodes++;
+  if ((ctx.nodes & 255) === 0 && Date.now() >= ctx.deadline) {
+    ctx.aborted = true;
+    return 0;
+  }
+
+  const moves = getCheckersValidMoves(board, currentSide, ctx.forcedCapture, continueFrom);
+  if (moves.length === 0) {
+    return currentSide === botSide ? -(50000 + depth * 100) : 50000 + depth * 100;
+  }
+  if (depth <= 0 && !continueFrom) {
+    return evaluateCheckersBoard(board, botSide, ctx.advanced);
+  }
+
+  // 捕獲手を優先
+  moves.sort((a, b) => (b.captured ? 1 : 0) - (a.captured ? 1 : 0));
+
+  const oppSide: 0 | 1 = currentSide === 0 ? 1 : 0;
+  const isMax = currentSide === botSide;
+
+  if (isMax) {
+    let best = -Infinity;
+    for (const m of moves) {
+      const { nextBoard, continues } = applyCheckersMoveSim(board, m);
+      const val = continues
+        ? checkersMinimax(nextBoard, depth, alpha, beta, currentSide, botSide, { row: m.toRow, col: m.toCol }, ctx)
+        : checkersMinimax(nextBoard, depth - 1, alpha, beta, oppSide, botSide, null, ctx);
+      if (ctx.aborted) return 0;
+      if (val > best) best = val;
+      if (best > alpha) alpha = best;
+      if (beta <= alpha) break;
+    }
+    return best;
+  } else {
+    let best = Infinity;
+    for (const m of moves) {
+      const { nextBoard, continues } = applyCheckersMoveSim(board, m);
+      const val = continues
+        ? checkersMinimax(nextBoard, depth, alpha, beta, currentSide, botSide, { row: m.toRow, col: m.toCol }, ctx)
+        : checkersMinimax(nextBoard, depth - 1, alpha, beta, oppSide, botSide, null, ctx);
+      if (ctx.aborted) return 0;
+      if (val < best) best = val;
+      if (best < beta) beta = best;
+      if (beta <= alpha) break;
+    }
+    return best;
+  }
+}
+
 export function computeCheckersBotAction(
-  state: CheckersInternalState
+  state: CheckersInternalState,
+  difficulty: CpuDifficulty = 'normal'
 ): { type: string; payload?: unknown } | null {
   if (state.phase !== 'playing') return null;
   const bot = state.players[state.turnIndex];
@@ -394,69 +545,79 @@ export function computeCheckersBotAction(
     };
   }
 
+  if (difficulty === 'normal') {
+    const scored = moves.map((m) => {
+      const { nextBoard, continues } = applyCheckersMoveSim(state.board, m);
+      const piece = nextBoard[m.toRow][m.toCol]!;
+      let score = 0;
+      if (m.captured) {
+        const capPiece = state.board[m.captured.row][m.captured.col];
+        score += capPiece?.king ? 55 : 38;
+        if (continues) score += 25;
+      }
+      if (!piece.king) {
+        const advance = piece.owner === 0 ? 7 - m.toRow : m.toRow;
+        score += advance * 3.5;
+      }
+      score += (3.5 - Math.abs(m.toCol - 3.5)) * 2.0;
+      if (!continues) {
+        const oppMoves = getCheckersValidMoves(nextBoard, oppSide, state.rules.forcedCapture, null);
+        if (oppMoves.length === 0) score += 1000;
+        else if (oppMoves.some((om) => om.captured !== null)) score -= 18;
+      }
+      return { move: m, score };
+    });
+    const chosen = pickScoredMove(scored, 'normal', { normalNoise: 20, normalTopK: 3 }) ?? moves[0];
+    return {
+      type: 'move',
+      payload: {
+        fromRow: chosen.fromRow,
+        fromCol: chosen.fromCol,
+        toRow: chosen.toRow,
+        toCol: chosen.toCol,
+      },
+    };
+  }
+
+  const maxDepth = difficulty === 'strongest' ? 7 : 4;
+  const startDepth = difficulty === 'strongest' ? 4 : 4;
+  const deadline = Date.now() + (difficulty === 'strongest' ? 85 : 55);
   let bestMove = moves[0];
-  let bestScore = -Infinity;
+  let ordered = [...moves].sort((a, b) => (b.captured ? 1 : 0) - (a.captured ? 1 : 0));
 
-  for (const m of moves) {
-    const nextBoard = cloneBoard(state.board);
-    const piece = nextBoard[m.fromRow][m.fromCol]!;
-    nextBoard[m.fromRow][m.fromCol] = null;
-    if (m.captured) {
-      nextBoard[m.captured.row][m.captured.col] = null;
-    }
-    const reachedBack =
-      (piece.owner === 0 && m.toRow === 0) || (piece.owner === 1 && m.toRow === BOARD_SIZE - 1);
-    const justPromoted = !piece.king && reachedBack;
-    if (justPromoted) piece.king = true;
-    nextBoard[m.toRow][m.toCol] = piece;
+  for (let depth = startDepth; depth <= maxDepth; depth++) {
+    const ctx: CheckersSearchCtx = {
+      deadline,
+      aborted: false,
+      nodes: 0,
+      forcedCapture: state.rules.forcedCapture,
+      advanced: difficulty === 'strongest',
+    };
+    let iterBest = ordered[0];
+    let iterBestScore = -Infinity;
+    let alpha = -Infinity;
+    const nextScored: { m: CheckersMove; s: number }[] = [];
 
-    let score = 0;
-
-    // 捕獲ボーナス
-    if (m.captured) {
-      const capPiece = state.board[m.captured.row][m.captured.col];
-      score += capPiece?.king ? 55 : 38;
-      if (!justPromoted) {
-        const chain = getCapturesFrom(nextBoard, m.toRow, m.toCol);
-        if (chain.length > 0) score += 28;
+    for (const m of ordered) {
+      const { nextBoard, continues } = applyCheckersMoveSim(state.board, m);
+      const score = continues
+        ? checkersMinimax(nextBoard, depth, alpha, Infinity, bot.side, bot.side, { row: m.toRow, col: m.toCol }, ctx)
+        : checkersMinimax(nextBoard, depth - 1, alpha, Infinity, oppSide, bot.side, null, ctx);
+      if (ctx.aborted) break;
+      nextScored.push({ m, s: score });
+      if (score > iterBestScore) {
+        iterBestScore = score;
+        iterBest = m;
       }
+      if (score > alpha) alpha = score;
     }
 
-    // キング昇格ボーナス
-    if (justPromoted) score += 45;
-
-    // 前進・中央制御
-    if (!piece.king) {
-      const advance = piece.owner === 0 ? 7 - m.toRow : m.toRow;
-      score += advance * 3.5;
-    }
-    const centerBonus = 3.5 - Math.abs(m.toCol - 3.5);
-    score += centerBonus * 2.2;
-
-    // 盤端（安全）のわずかなボーナス
-    if (m.toCol === 0 || m.toCol === 7) score += 2;
-
-    // 次の相手手番で取られる危険をペナルティ（連続ジャンプ継続中は除く）
-    const continues = m.captured !== null && !justPromoted && getCapturesFrom(nextBoard, m.toRow, m.toCol).length > 0;
-    if (!continues) {
-      const oppMoves = getCheckersValidMoves(nextBoard, oppSide, state.rules.forcedCapture, null);
-      const oppCaptures = oppMoves.filter((om) => om.captured !== null);
-      if (oppCaptures.length > 0) {
-        score -= 32;
-        if (oppCaptures.some((om) => om.captured?.row === m.toRow && om.captured?.col === m.toCol)) {
-          score -= piece.king ? 25 : 12;
-        }
-      }
-      if (oppMoves.length === 0) {
-        score += 1000;
-      }
-    }
-
-    score += Math.random() * 1.5;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMove = m;
+    if (!ctx.aborted) {
+      bestMove = iterBest;
+      ordered = nextScored.sort((a, b) => b.s - a.s).map((x) => x.m);
+      if (iterBestScore >= 40000) break;
+    } else {
+      break;
     }
   }
 
